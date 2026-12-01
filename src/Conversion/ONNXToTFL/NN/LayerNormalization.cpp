@@ -20,19 +20,20 @@ public:
       ConversionPatternRewriter &rewriter) const override {
     auto inputType = dyn_cast<RankedTensorType>(op.getX().getType());
     auto scaleType = dyn_cast<RankedTensorType>(op.getScale().getType());
+    bool hasBias = !isa<NoneType>(op.getB().getType());
     auto biasType = dyn_cast<RankedTensorType>(op.getB().getType());
     auto resultType = dyn_cast<RankedTensorType>(op.getY().getType());
-    if (!inputType || !scaleType || !biasType || !resultType ||
+    if (!inputType || !scaleType || !resultType ||
         failed(validateStaticF32Tensor(
             op, inputType, "LayerNormalization input")) ||
         failed(validateStaticF32Tensor(
             op, scaleType, "LayerNormalization scale")) ||
-        failed(
-            validateStaticF32Tensor(op, biasType, "LayerNormalization bias")) ||
+        (hasBias && (!biasType || failed(validateStaticF32Tensor(op, biasType,
+                                      "LayerNormalization bias")))) ||
         failed(validateStaticF32Tensor(
             op, resultType, "LayerNormalization result"))) {
       op.emitError("ONNXToTFL LayerNormalization requires static FP32 input, "
-                   "scale, bias, and result tensors");
+                   "scale, optional bias, and result tensors");
       return failure();
     }
 
@@ -42,10 +43,11 @@ public:
     int64_t normalizedAxis = normalizeAxis(op.getAxis(), inputType.getRank());
     if (inputType.getRank() >= 2 && inputType.getRank() <= 5 &&
         resultType == inputType && normalizedAxis == inputType.getRank() - 1 &&
-        scaleType.getRank() == 1 && biasType.getRank() == 1 &&
+        scaleType.getRank() == 1 &&
         scaleType.getShape()[0] == inputType.getShape().back() &&
-        biasType.getShape() == scaleType.getShape() && op.getStashType() == 1 &&
-        isa<NoneType>(op.getMean().getType()) &&
+        (!hasBias || (biasType.getRank() == 1 &&
+                         biasType.getShape() == scaleType.getShape())) &&
+        op.getStashType() == 1 && isa<NoneType>(op.getMean().getType()) &&
         isa<NoneType>(op.getInvStdDev().getType())) {
       auto calculationType =
           cast<RankedTensorType>(convertRank4NCHWToNHWCType(inputType));
@@ -100,16 +102,19 @@ public:
         scale = createTFLOperation(rewriter, op.getLoc(), "tfl.reshape",
             TypeRange{parameterType}, ValueRange{scale, parameterShapeValue})
                     ->getResult(0);
-        bias = createTFLOperation(rewriter, op.getLoc(), "tfl.reshape",
-            TypeRange{parameterType}, ValueRange{bias, parameterShapeValue})
-                   ->getResult(0);
+        if (hasBias)
+          bias = createTFLOperation(rewriter, op.getLoc(), "tfl.reshape",
+              TypeRange{parameterType}, ValueRange{bias, parameterShapeValue})
+                     ->getResult(0);
       }
       Value scaled = createTFLOperation(rewriter, op.getLoc(), "tfl.mul",
           TypeRange{calculationType}, ValueRange{normalized, scale}, fusedNone)
                          ->getResult(0);
-      Value shifted = createTFLOperation(rewriter, op.getLoc(), "tfl.add",
-          TypeRange{calculationType}, ValueRange{scaled, bias}, fusedNone)
-                          ->getResult(0);
+      Value shifted = scaled;
+      if (hasBias)
+        shifted = createTFLOperation(rewriter, op.getLoc(), "tfl.add",
+            TypeRange{calculationType}, ValueRange{scaled, bias}, fusedNone)
+                      ->getResult(0);
       SmallVector<NamedAttribute> noValueAttributes{
           rewriter.getNamedAttr("value", rewriter.getUnitAttr())};
       Operation *noValue =
@@ -122,7 +127,8 @@ public:
 
     int64_t rank = inputType.getRank();
     if (rank < 3 || rank > 5 || scaleType.getRank() != rank - 1 ||
-        biasType.getRank() != rank - 1 || resultType != inputType) {
+        (hasBias && biasType.getRank() != rank - 1) ||
+        resultType != inputType) {
       op.emitError("ONNXToTFL LayerNormalization supports rank-2 through "
                    "rank-5 last-axis normalization and rank-3 through rank-5 "
                    "InstanceNormalization forms");
@@ -133,7 +139,8 @@ public:
     expectedParameterShape[0] = channels;
     if (normalizedAxis != 2 || op.getStashType() != 1 ||
         !llvm::equal(scaleType.getShape(), expectedParameterShape) ||
-        !llvm::equal(biasType.getShape(), expectedParameterShape) ||
+        (hasBias &&
+            !llvm::equal(biasType.getShape(), expectedParameterShape)) ||
         !isa<NoneType>(op.getMean().getType()) ||
         !isa<NoneType>(op.getInvStdDev().getType())) {
       op.emitError("unsupported LayerNormalization configuration: expected "
@@ -202,19 +209,23 @@ public:
     Operation *scaled = createTFLOperation(rewriter, op.getLoc(), "tfl.mul",
         TypeRange{calculationType},
         ValueRange{normalized->getResult(0), scale->getResult(0)}, fusedNone);
-    Operation *bias = createTFLOperation(rewriter, op.getLoc(), "tfl.reshape",
-        TypeRange{parameterType}, ValueRange{adaptor.getB(), parameterShape});
-    Operation *shifted = createTFLOperation(rewriter, op.getLoc(), "tfl.add",
-        TypeRange{calculationType},
-        ValueRange{scaled->getResult(0), bias->getResult(0)}, fusedNone);
+    Value shifted = scaled->getResult(0);
+    if (hasBias) {
+      Operation *bias = createTFLOperation(rewriter, op.getLoc(), "tfl.reshape",
+          TypeRange{parameterType}, ValueRange{adaptor.getB(), parameterShape});
+      shifted = createTFLOperation(rewriter, op.getLoc(), "tfl.add",
+          TypeRange{calculationType}, ValueRange{shifted, bias->getResult(0)},
+          fusedNone)
+                    ->getResult(0);
+    }
 
     SmallVector<NamedAttribute> noValueAttributes{
         rewriter.getNamedAttr("value", rewriter.getUnitAttr())};
     Operation *noValue =
         createTFLOperation(rewriter, op.getLoc(), "tfl.no_value",
             TypeRange{rewriter.getNoneType()}, {}, noValueAttributes);
-    rewriter.replaceOp(op, ValueRange{shifted->getResult(0),
-                               noValue->getResult(0), noValue->getResult(0)});
+    rewriter.replaceOp(
+        op, ValueRange{shifted, noValue->getResult(0), noValue->getResult(0)});
     return success();
   }
 };
