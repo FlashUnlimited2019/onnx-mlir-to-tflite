@@ -110,32 +110,38 @@ options, layout selection, diagnostics, and large-model conversion.
 
 ## Compiler Architecture
 
-The pipeline lowers ONNX through multiple MLIR representations rather than
-translating it into a TensorFlow execution graph.
+ONNX-MLIR to TFLite follows a multi-stage MLIR-based compilation architecture,
+combining project-specific compiler optimizations with complementary
+TensorFlow/LiteRT optimization passes to produce native, optimized TFLite models.
 
-```mermaid
-flowchart TD
-    A[ONNX model] -->|onnx-mlir --EmitONNXIR| B[ONNX Dialect MLIR]
-    B -->|onnx-mlir-opt --convert-onnx-to-tfl| C[TFL Dialect MLIR]
-    C -->|litert-opt, enabled by default| D[Optimized TFL Dialect MLIR]
-    D -->|flatbuffer_translate| E[TFLite FlatBuffer]
-    C -->|flatbuffer_translate, optional optimization skipped| E
-```
+![ONNX-to-TFLite compilation pipeline: ONNX import, optimizing ONNX-to-TFL compiler, optimized TFL Dialect MLIR, optional additional LiteRT optimization, and native TFLite FlatBuffer export](docs/assets/diagrams/compiler-pipeline-dark-v2.svg)
 
-The `--no-optimize-tfl` option belongs to the `onnx-to-tflite` driver. It
-selects the bypass path by skipping `litert-opt`, while still using
-`flatbuffer_translate` for export; it is not a `flatbuffer_translate` option.
+The compilation pipeline consists of four main stages:
 
-The `onnx-to-tflite` driver orchestrates the full pipeline. ONNX-MLIR provides
-ONNX importing, shape inference, and canonicalization. Project-specific MLIR
-Dialect Conversion patterns fully legalize ONNX operations into the TFL
-Dialect, while the optional TensorFlow/LiteRT stage applies further
-canonicalization, fusion, and cleanup before export.
+- **ONNX import:** Reuses the ONNX-MLIR importer, shape inference, and
+  canonicalization infrastructure to construct the ONNX Dialect MLIR.
+- **Optimizing ONNX-to-TFL compilation:** Performs project-specific graph
+  rewriting, layout analysis, operator legalization, and structural
+  optimization to produce optimized TFL Dialect MLIR.
+- **Complementary TFL optimization:** Applies additional TensorFlow/LiteRT
+  canonicalization, fusion, and cleanup passes through `litert-opt`,
+  enabled by default.
+- **Verified FlatBuffer export:** Serializes the resulting TFL Dialect MLIR
+  into a native, builtin-only TFLite model through `flatbuffer_translate`,
+  with structural and inference signature validation.
 
-The ONNX-MLIR and TensorFlow toolchains use separate processes and a checked
-textual MLIR interface to avoid mixing incompatible LLVM/MLIR C++ ABIs.
+**The project's own compiler optimizations are independent of the optional
+TensorFlow/LiteRT optimization stage.** Disabling `litert-opt` with
+`--no-optimize-tfl` preserves project-specific optimizations and exports the
+compiler-generated TFL Dialect MLIR directly.
 
-See [Architecture](docs/architecture.md) for the complete design.
+The entire pipeline is orchestrated by the `onnx-to-tflite` driver, without
+constructing TensorFlow graphs, Keras models, or SavedModel artifacts.
+The ONNX-MLIR and TensorFlow toolchains communicate through a verified textual
+MLIR interface, avoiding incompatible LLVM/MLIR C++ ABI dependencies within
+a single process.
+
+See [Architecture](docs/architecture.md) for the complete compiler design.
 
 ## Compiler Optimizations
 

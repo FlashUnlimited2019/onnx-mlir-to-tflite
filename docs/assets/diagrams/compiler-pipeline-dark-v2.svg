@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="832" viewBox="0 0 880 832" role="img" aria-labelledby="title desc">
+  <title id="title">ONNX-MLIR to TFLite compiler pipeline</title>
+  <desc id="desc">ONNX models are imported with onnx-mlir --EmitONNXIR. The project's ONNX-to-TFL compiler performs dialect conversion and its own graph and layout optimizations using onnx-mlir-opt --convert-onnx-to-tfl, producing optimized TFL Dialect MLIR. TensorFlow/LiteRT litert-opt applies additional, optional optimizations, enabled by default. Disabling this stage does not disable the project's compiler optimizations. TensorFlow flatbuffer_translate exports the builtin-only TFLite FlatBuffer.</desc>
+  <defs>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif; text-anchor: middle; }
+      .node-title { font-size: 23px; font-weight: 650; fill: #182230; }
+      .node-subtitle { font-size: 16px; fill: #475569; }
+      .command { font-family: ui-monospace, "SFMono-Regular", Consolas, "Liberation Mono", monospace; font-size: 16px; fill: #E2E8F0; }
+      .note { font-size: 14px; fill: #AAB5C3; }
+      .arrow { fill: none; stroke: #AAB5C3; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
+    </style>
+  </defs>
+  <rect x="1" y="1" width="878" height="830" rx="18" fill="#171B20" stroke="#333B45" stroke-width="1.5"/>
+
+  <!-- Source model -->
+  <rect x="36" y="24" width="808" height="76" rx="11" fill="#222831" stroke="#414B58" stroke-width="1.4"/>
+  <text class="node-title" x="440" y="57" style="fill:#F1F5F9">ONNX Model (.onnx)</text>
+  <text class="node-subtitle" x="440" y="81" style="fill:#C3CDD9">Protobuf</text>
+
+  <path class="arrow" d="M440 109 V124 M434 118 L440 124 L446 118"/>
+  <text class="command" x="440" y="148">onnx-mlir --EmitONNXIR</text>
+
+  <!-- ONNX IR -->
+  <rect x="36" y="161" width="808" height="76" rx="11" fill="#E5EEFB" stroke="#B6CBE8" stroke-width="1.4"/>
+  <text class="node-title" x="440" y="194">ONNX Dialect MLIR</text>
+  <text class="node-subtitle" x="440" y="218">Shape Inference / Canonicalization</text>
+
+  <path class="arrow" d="M440 246 V264 M434 258 L440 264 L446 258"/>
+
+  <!-- Project-specific compiler stage, intentionally concise -->
+  <rect x="36" y="274" width="808" height="76" rx="11" fill="#203832" stroke="#65AE96" stroke-width="1.6"/>
+  <text class="node-title" x="440" y="307" style="fill:#BCE9D7">ONNX-to-TFL Compiler</text>
+  <text class="command" x="440" y="331" style="fill:#D7E9E0">onnx-mlir-opt --convert-onnx-to-tfl</text>
+
+  <path class="arrow" d="M440 359 V377 M434 371 L440 377 L446 371"/>
+
+  <!-- Already optimized by the project's own compiler -->
+  <rect x="36" y="387" width="808" height="76" rx="11" fill="#E2F2E8" stroke="#B5D8C2" stroke-width="1.4"/>
+  <text class="node-title" x="440" y="420">Optimized TFL Dialect MLIR</text>
+  <text class="node-subtitle" x="440" y="444">Project-specific Graph &amp; Layout Optimizations</text>
+
+  <!-- Complementary downstream optimization -->
+  <path class="arrow" d="M440 472 V490 M434 484 L440 490 L446 484"/>
+  <text class="command" x="440" y="514">TensorFlow/LiteRT litert-opt</text>
+  <text class="note" x="440" y="535">Additional optimization · Optional, enabled by default</text>
+
+  <rect x="36" y="548" width="808" height="76" rx="11" fill="#E2F2E8" stroke="#B5D8C2" stroke-width="1.4"/>
+  <text class="node-title" x="440" y="581">Further-optimized TFL Dialect MLIR</text>
+  <text class="node-subtitle" x="440" y="605">Fusion / Canonicalization</text>
+
+  <path class="arrow" d="M440 633 V651 M434 645 L440 651 L446 645"/>
+  <text class="command" x="440" y="675">TensorFlow flatbuffer_translate</text>
+
+  <!-- Deployment artifact -->
+  <rect x="36" y="688" width="808" height="76" rx="11" fill="#FFF2DB" stroke="#E9D0A4" stroke-width="1.4"/>
+  <text class="node-title" x="440" y="721">TFLite Model (.tflite)</text>
+  <text class="node-subtitle" x="440" y="745">Native FlatBuffer / Builtin Operators</text>
+  <text class="note" x="440" y="802">Default compilation pipeline</text>
+</svg>
