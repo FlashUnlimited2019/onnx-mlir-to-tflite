@@ -25,6 +25,7 @@
 #include "mlir/Conversion/ReconcileUnrealizedCasts/ReconcileUnrealizedCasts.h"
 #include "src/Accelerators/Accelerator.hpp"
 #include "src/Compiler/CompilerPasses.hpp"
+#include "src/Conversion/ONNXToTFL/Tensor/LayoutCleanup.hpp"
 
 #include "mlir/InitAllPasses.h"
 #include "mlir/Pass/Pass.h"
@@ -183,6 +184,10 @@ void registerOMPasses(int optLevel) {
 
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
     return createConvertONNXToTFLPass();
+  });
+
+  mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
+    return createTFLSliceLivePartitionsPass();
   });
 
 #ifdef ONNX_MLIR_ENABLE_STABLEHLO

@@ -4,6 +4,7 @@
 
 // Copyright 2026 FlashUnlimited2019.
 
+#include "src/Conversion/ONNXToTFL/Tensor/LayoutCleanup.hpp"
 #include "src/Conversion/ONNXToTFL/ONNXToTFLCommon.hpp"
 
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
@@ -665,6 +666,94 @@ public:
   }
 };
 
+// Some backends require a consumer for every split result. Work in physical
+// coordinates after lowering so this also covers splits introduced internally.
+// A function return is a use, just like any other consumer.
+class SliceLivePartitions final : public RewritePattern {
+public:
+  SliceLivePartitions(MLIRContext *ctx, StringRef name)
+      : RewritePattern(name, 3, ctx) {}
+
+  LogicalResult matchAndRewrite(
+      Operation *op, PatternRewriter &rewriter) const override {
+    bool variable = op->getName().getStringRef() == "tfl.split_v";
+    int64_t count = op->getNumResults();
+    if (!count || op->getNumOperands() != (variable ? 3u : 2u) ||
+        op->getNumRegions() || op->getNumSuccessors() ||
+        llvm::none_of(op->getResults(), [](Value v) { return v.use_empty(); }))
+      return failure();
+    auto splits = op->getAttrOfType<IntegerAttr>("num_splits");
+    if (!splits || !splits.getType().isSignlessInteger(32) ||
+        splits.getInt() != count)
+      return failure();
+
+    Value input = op->getOperand(variable ? 0 : 1);
+    Value dim = op->getOperand(variable ? 2 : 0);
+    auto type = tensorType(input);
+    auto axisType = tensorType(dim);
+    // Stay within the portable Slice rank limit and static i32 bounds.
+    if (!type || !type.getElementType().isF32() || type.getRank() < 1 ||
+        type.getRank() > 5 || !axisType || axisType.getRank() != 0 ||
+        !axisType.getElementType().isSignlessInteger(32))
+      return failure();
+    auto axes = getConstantIntValues(dim);
+    if (failed(axes) || axes->size() != 1)
+      return failure();
+    int64_t axis = normalizeAxis(axes->front(), type.getRank());
+    if (axis < 0 || axis >= type.getRank())
+      return failure();
+    int64_t extent = type.getDimSize(axis);
+    SmallVector<int64_t> widths;
+    if (variable) {
+      auto sizesType = tensorType(op->getOperand(1));
+      if (!sizesType || sizesType.getRank() != 1 ||
+          sizesType.getDimSize(0) != count ||
+          !sizesType.getElementType().isSignlessInteger(32))
+        return failure();
+      auto sizes = getConstantIntValues(op->getOperand(1));
+      if (failed(sizes) || sizes->size() != op->getNumResults())
+        return failure();
+      widths = std::move(*sizes);
+    } else {
+      if (extent % count != 0)
+        return failure();
+      widths.assign(count, extent / count);
+    }
+
+    // Prove every window, including unused ones, before changing any uses.
+    int64_t offset = 0;
+    SmallVector<int64_t> shape(type.getShape());
+    for (auto [result, width] : llvm::zip(op->getResults(), widths)) {
+      if (width < 0 || width > extent - offset ||
+          (width == 0 && !result.use_empty()))
+        return failure();
+      shape[axis] = width;
+      if (result.getType() !=
+          RankedTensorType::get(shape, type.getElementType()))
+        return failure();
+      offset += width;
+    }
+    if (offset != extent)
+      return failure();
+
+    SmallVector<int64_t> begin(type.getRank(), 0);
+    Location loc = op->getLoc();
+    for (auto [result, width] : llvm::zip(op->getResults(), widths)) {
+      if (!result.use_empty()) {
+        shape[axis] = width;
+        Value start = constant(rewriter, loc, begin);
+        Value size = constant(rewriter, loc, shape);
+        Value slice = createLayoutOp(rewriter, loc, "tfl.slice",
+            result.getType(), ValueRange{input, start, size});
+        rewriter.replaceAllUsesWith(result, slice);
+      }
+      begin[axis] += width;
+    }
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
+
 class ComposeSlices final : public RewritePattern {
 public:
   explicit ComposeSlices(MLIRContext *ctx)
@@ -1047,22 +1136,23 @@ public:
   }
 };
 
-} // namespace
-
-LogicalResult optimizeTFLLocalLayouts(ModuleOp module) {
+LogicalResult cleanupLayouts(ModuleOp module, bool splitsOnly) {
   RewritePatternSet patterns(module.getContext());
-  patterns.add<FoldConvChannelShuffle, ComposeTransposes, CommuteWindowOrTile,
-      ComposeSlices, CommuteSingletonReshape, ReduceSingletonTranspose,
-      HoistConcatSingletonReshapes, CommutePointwiseTranspose,
-      CommutePadTranspose, CommutePointwiseReshape, CommuteSelectTranspose,
-      SingletonGatherToReshape>(module.getContext());
+  patterns.add<SliceLivePartitions>(module.getContext(), "tfl.split");
+  patterns.add<SliceLivePartitions>(module.getContext(), "tfl.split_v");
+  if (!splitsOnly)
+    patterns.add<FoldConvChannelShuffle, ComposeTransposes, CommuteWindowOrTile,
+        ComposeSlices, CommuteSingletonReshape, ReduceSingletonTranspose,
+        HoistConcatSingletonReshapes, CommutePointwiseTranspose,
+        CommutePadTranspose, CommutePointwiseReshape, CommuteSelectTranspose,
+        SingletonGatherToReshape>(module.getContext());
   SmallVector<Operation *> roots;
   module.walk([&](Operation *op) {
-    if (op->getName().getStringRef() == "tfl.transpose" ||
-        op->getName().getStringRef() == "tfl.slice" ||
-        op->getName().getStringRef() == "tfl.reshape" ||
-        op->getName().getStringRef() == "tfl.gather" ||
-        op->getName().getStringRef() == "tfl.concatenation")
+    StringRef name = op->getName().getStringRef();
+    if (name == "tfl.split" || name == "tfl.split_v" ||
+        (!splitsOnly && (name == "tfl.transpose" || name == "tfl.slice" ||
+                            name == "tfl.reshape" || name == "tfl.gather" ||
+                            name == "tfl.concatenation")))
       roots.push_back(op);
   });
   GreedyRewriteConfig config;
@@ -1072,6 +1162,35 @@ LogicalResult optimizeTFLLocalLayouts(ModuleOp module) {
       .enableConstantCSE(false);
   return applyOpPatternsGreedily(
       roots, FrozenRewritePatternSet(std::move(patterns)), config);
+}
+
+// LiteRT can eliminate consumers after the initial layout cleanup. Revisit
+// only splits, not the rest of the already optimized graph.
+class TFLSliceLivePartitionsPass final
+    : public PassWrapper<TFLSliceLivePartitionsPass, OperationPass<ModuleOp>> {
+public:
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(TFLSliceLivePartitionsPass)
+  StringRef getArgument() const override { return "tfl-slice-live-partitions"; }
+  StringRef getDescription() const override {
+    return "Replace partially used static TFL splits with slices";
+  }
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<arith::ArithDialect>();
+  }
+  void runOnOperation() override {
+    if (failed(cleanupLayouts(getOperation(), true)))
+      signalPassFailure();
+  }
+};
+
+} // namespace
+
+LogicalResult optimizeTFLLocalLayouts(ModuleOp module) {
+  return cleanupLayouts(module, false);
+}
+
+std::unique_ptr<Pass> createTFLSliceLivePartitionsPass() {
+  return std::make_unique<TFLSliceLivePartitionsPass>();
 }
 
 } // namespace onnx_mlir

@@ -418,14 +418,21 @@ may produce small rounding differences; speedups remain backend-dependent.
 
 ### Equal-split selection
 
-Static splits with equal, positive output widths use the TFL `Split` builtin.
-Unequal or empty partitions retain `SplitV`. Axis mapping follows the selected
+Static splits with equal, positive output widths initially use the TFL `Split`
+builtin. Unequal or empty partitions use `SplitV`. Axis mapping follows the selected
 physical layout. This allows backends supporting equal splits to retain larger
 accelerated subgraphs without requiring variable-split support; performance
 still depends on the runtime and target hardware.
 
 Single-part LSTM input or state splits are bypassed when their sole output
 has exactly the input type and covers the entire split axis.
+
+The optional LiteRT optimizer can remove a consumer after lowering. If the
+exported main graph still contains partially used splits, the driver runs
+the split-only rewrite on the optimized MLIR and verifies a separate export.
+It keeps the original verified model if the second export fails or does not
+reduce the number of affected splits. Replacing one split with several
+slices can increase the operator count; the goal is backend compatibility.
 
 ## TFL structural rewrites
 
@@ -446,6 +453,7 @@ clearer in TFL form:
 | Pointwise singleton views | Move a singleton-only reshape through pointwise computation and bypass matching operand reshapes | Broadcast axes and inferred output rank remain valid, no real dimensions are split or merged, ranks at most four, and a strict reduction in view count |
 | Padding layout round trip | `Transpose -> Pad/PadV2 -> inverse Transpose` becomes reordered padding | Static FP32 ranks at most four, nonnegative constant paddings, exact output shape, preserved scalar fill value, and a single-use padding result |
 | Masked layout motion | Move a transpose through `SelectV2`, bypass compatible index-free broadcasts, and cancel operand transposes | Static ranks at most four; every operand becomes a view without reordering non-unit axes; exact broadcast/output shape; a single-use selection result; shared operand producers remain intact |
+| Partially used `Split` / `SplitV` | Replace the split with one `Slice` per used partition, shared by all its consumers. Model outputs count as uses. Fully used splits are unchanged. | Static FP32 input of rank 1–5, constant physical axis and known widths, exact partition coverage and result shapes, and nonempty used partitions. Offsets include skipped partitions. |
 | Singleton-axis selection | Scalar-index `Gather` becomes a reshape | Constant index zero, selected extent one, `batch_dims=0`, and exact physical output shape/type; unchecked runtime indices and vector indices do not match |
 
 The broadcast-folding proof checks the exact linear index mapping for bounded

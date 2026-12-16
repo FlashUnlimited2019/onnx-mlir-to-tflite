@@ -159,7 +159,7 @@ def _should_use_buffer_offset(input_path: Path) -> bool:
 
 
 class _SignatureFlatBuffer:
-    """Bounded access to signature metadata using only the Python stdlib.
+    """Bounded access to signature and graph metadata using the Python stdlib.
 
     Field numbers follow TensorFlow's schema.fbs. Do not unpack/repack the
     model: large files can contain weights addressed by absolute file offsets.
@@ -233,6 +233,35 @@ class _SignatureFlatBuffer:
         if self.read(start + 4 + size, 1) != b"\0":
             raise RuntimeError("unterminated signature metadata string")
         return self.read(start + 4, size).decode("utf-8")
+
+    def partial_splits(self):
+        """Count split operators with unreferenced results in the exported graph."""
+        model = self.indirect(0)
+        codes, count = self.vector(model, 1)
+        split_codes = set()
+        for i in range(count):
+            code = self.indirect(codes + 4 * i)
+            builtin = self.uint(code, 3) or self.uint(code, 0, "<b")
+            if builtin in (49, 102):  # BuiltinOperator.SPLIT and SPLIT_V
+                split_codes.add(i)
+        if not split_codes:
+            return 0
+
+        def indices(table, slot):
+            start, length = self.vector(table, slot)
+            return (self.scalar(start + 4 * j, "<i") for j in range(length))
+
+        graphs, _ = self.vector(model, 2)
+        main = self.indirect(graphs)
+        used = set(indices(main, 2))  # Public outputs need no internal consumer.
+        partitions = []
+        ops, count = self.vector(main, 3)
+        for i in range(count):
+            op = self.indirect(ops + 4 * i)
+            used.update(indices(op, 1))
+            if self.uint(op, 0) in split_codes:
+                partitions.append(set(indices(op, 2)))
+        return sum(not outputs.issubset(used) for outputs in partitions)
 
     def order(self, model):
         metadata, count = self.vector(model, 6)
@@ -353,6 +382,112 @@ def _normalize_signature_order(path: Path) -> None:
         raise RuntimeError(f"invalid signature metadata: {error}") from error
 
 
+def _export_and_verify(
+    translator, tfl_mlir_path, flatbuffer_path, verified_mlir_path, use_buffer_offset
+):
+    export_command = [
+        str(translator),
+        "-mlir-to-tflite-flatbuffer",
+        str(tfl_mlir_path),
+        "-o",
+        str(flatbuffer_path),
+        "-emit-builtin-tflite-ops=true",
+        "-emit-select-tf-ops=false",
+        "-emit-custom-ops=false",
+    ]
+    if use_buffer_offset:
+        export_command.append("--use-buffer-offset")
+    _run(export_command, "TFLite FlatBuffer export")
+    if not flatbuffer_path.is_file() or flatbuffer_path.stat().st_size == 0:
+        raise RuntimeError("FlatBuffer exporter produced an empty output")
+    with flatbuffer_path.open("rb") as flatbuffer:
+        if flatbuffer.read(8)[4:8] != b"TFL3":
+            raise RuntimeError("exported file does not have the TFL3 identifier")
+
+    _normalize_signature_order(flatbuffer_path)
+
+    # Importing the file again exercises TensorFlow's schema verifier and
+    # ensures the result is parseable as an actual TFLite model.
+    verification_command = [
+        str(translator),
+        "--tflite-flatbuffer-to-mlir",
+        str(flatbuffer_path),
+        "-o",
+        str(verified_mlir_path),
+    ]
+    if use_buffer_offset:
+        verification_command.append("--use-external-constant")
+    _run(verification_command, "TFLite FlatBuffer verification")
+
+
+def _partial_split_count(path: Path) -> int:
+    with path.open("rb") as stream:
+        return _SignatureFlatBuffer(stream).partial_splits()
+
+
+def _cleanup_exported_splits(
+    tfl_mlir_path: Path,
+    flatbuffer_path: Path,
+    litert_opt: Path,
+    onnx_mlir_opt: Path,
+    translator: Path,
+    use_buffer_offset: bool,
+):
+    """Revisit splits only if LiteRT left unused outputs, e.g. after folding a zero product."""
+    work_dir = flatbuffer_path.parent
+    generic = work_dir / "model.generic.mlir"
+    sliced = work_dir / "model.sliced.mlir"
+    candidate = work_dir / "model.sliced.tflite"
+    try:
+        partial = _partial_split_count(flatbuffer_path)
+        if not partial:
+            return tfl_mlir_path, flatbuffer_path
+
+        # Generic assembly crosses the toolchain boundary without sharing TFL
+        # dialect libraries. The rewrite checks actual SSA uses and types.
+        _run(
+            [
+                str(litert_opt),
+                str(tfl_mlir_path),
+                "--mlir-print-op-generic",
+                "-o",
+                str(generic),
+            ],
+            "Generic TFL printing",
+        )
+        _run(
+            [
+                str(onnx_mlir_opt),
+                str(generic),
+                "--allow-unregistered-dialect",
+                "--tfl-slice-live-partitions",
+                "-o",
+                str(sliced),
+            ],
+            "Post-optimization split cleanup",
+        )
+        _export_and_verify(
+            translator,
+            sliced,
+            candidate,
+            work_dir / "verified-sliced.mlir",
+            use_buffer_offset,
+        )
+        remaining = _partial_split_count(candidate)
+        if remaining < partial:
+            tfl_mlir_path, flatbuffer_path = sliced, candidate
+            partial = remaining
+        if partial:
+            print(f"warning: {partial} split(s) retain unused outputs", file=sys.stderr)
+    except (OSError, RuntimeError) as error:
+        # Keep the verified original if the optional cross-version pass fails.
+        print(
+            f"warning: split cleanup skipped; keeping original export: {error}",
+            file=sys.stderr,
+        )
+    return tfl_mlir_path, flatbuffer_path
+
+
 def main() -> int:
     args = _parse_args()
     script = Path(__file__)
@@ -471,39 +606,23 @@ def main() -> int:
             if args.verify_each:
                 tfl_opt_command.append("--verify-each=true")
             _run(tfl_opt_command, "TFL dialect optimization")
-        export_command = [
-            str(flatbuffer_translate),
-            "-mlir-to-tflite-flatbuffer",
-            str(tfl_mlir_path),
-            "-o",
-            str(flatbuffer_path),
-            "-emit-builtin-tflite-ops=true",
-            "-emit-select-tf-ops=false",
-            "-emit-custom-ops=false",
-        ]
-        if use_buffer_offset:
-            export_command.append("--use-buffer-offset")
-        _run(export_command, "TFLite FlatBuffer export")
-        if not flatbuffer_path.is_file() or flatbuffer_path.stat().st_size == 0:
-            raise RuntimeError("FlatBuffer exporter produced an empty output")
-        with flatbuffer_path.open("rb") as flatbuffer:
-            if flatbuffer.read(8)[4:8] != b"TFL3":
-                raise RuntimeError("exported file does not have the TFL3 identifier")
+        _export_and_verify(
+            flatbuffer_translate,
+            tfl_mlir_path,
+            flatbuffer_path,
+            verified_mlir_path,
+            use_buffer_offset,
+        )
 
-        _normalize_signature_order(flatbuffer_path)
-
-        # Importing the file again exercises TensorFlow's schema verifier and
-        # ensures the result is parseable as an actual TFLite model.
-        verification_command = [
-            str(flatbuffer_translate),
-            "--tflite-flatbuffer-to-mlir",
-            str(flatbuffer_path),
-            "-o",
-            str(verified_mlir_path),
-        ]
-        if use_buffer_offset:
-            verification_command.append("--use-external-constant")
-        _run(verification_command, "TFLite FlatBuffer verification")
+        if litert_opt is not None:
+            tfl_mlir_path, flatbuffer_path = _cleanup_exported_splits(
+                tfl_mlir_path,
+                flatbuffer_path,
+                litert_opt,
+                onnx_mlir_opt,
+                flatbuffer_translate,
+                use_buffer_offset,
+            )
 
         # Only publish a file after export and schema round-trip validation.
         # Stage it next to the destination so the final atomic rename never

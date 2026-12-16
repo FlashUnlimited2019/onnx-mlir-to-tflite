@@ -19,8 +19,10 @@ module {
 }
 
 // CHECK-LABEL: func.func @main(%arg0: tensor<1x2x4x6xf32>{{( \{[^}]*\})?}}, %arg1: tensor<1x4x3x2xf32>{{( \{[^}]*\})?}}) -> (tensor<1x2x3x2xf32>{{( \{[^}]*\})?}})
-// CHECK: arith.constant dense<3> : tensor<i32>
-// CHECK: "tfl.split"({{.*}}, %arg0) {num_splits = 3 : i32} : (tensor<i32>, tensor<1x2x4x6xf32>) -> (tensor<1x2x4x2xf32>, tensor<1x2x4x2xf32>, tensor<1x2x4x2xf32>)
+// CHECK-DAG: %[[BEGIN:.*]] = arith.constant dense<0> : tensor<4xi32>
+// CHECK-DAG: %[[SIZE:.*]] = arith.constant dense<[1, 2, 4, 2]> : tensor<4xi32>
+// CHECK-NOT: "tfl.split
+// CHECK: "tfl.slice"(%arg0, %[[BEGIN]], %[[SIZE]]) : (tensor<1x2x4x6xf32>, tensor<4xi32>, tensor<4xi32>) -> tensor<1x2x4x2xf32>
 // CHECK: "tfl.batch_matmul"{{.*}} : (tensor<1x2x2x4xf32>, tensor<1x2x4x3xf32>) -> tensor<1x2x2x3xf32>
 // CHECK: "tfl.reduce_max"{{.*}} {keep_dims = true} : (tensor<1x2x2x3xf32>, tensor<1xi32>) -> tensor<1x2x2x1xf32>
 // CHECK: "tfl.exp"
