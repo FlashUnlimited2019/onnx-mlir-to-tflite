@@ -61,7 +61,7 @@ FailureOr<SmallVector<int64_t>> permutation(Operation *op) {
       !permType.getElementType().isSignlessInteger(32))
     return failure();
   auto perm = indexVector(op->getOperand(1), input.getRank());
-  if (failed(perm))
+  if (failed(perm) || perm->size() != static_cast<size_t>(input.getRank()))
     return failure();
   SmallVector<bool> seen(input.getRank(), false);
   for (auto [axis, value] : llvm::enumerate(*perm)) {
@@ -1066,6 +1066,104 @@ public:
   }
 };
 
+// Describe the source offsets visited by a row-major traversal of a
+// transpose. Each (extent, stride) pair is one loop, innermost first.
+// A run of consecutive axes can be flattened only if advancing the outer
+// axis is exactly equivalent to advancing through the entire inner run.
+// tensorType and checkedElementCount bound all stride and extent products.
+using Traversal = SmallVector<std::pair<int64_t, int64_t>>;
+
+int64_t checkedElementCount(RankedTensorType type) {
+  int64_t count = 1;
+  for (int64_t dim : type.getShape()) {
+    if (dim > std::numeric_limits<int64_t>::max() / count)
+      return -1;
+    count *= dim;
+  }
+  return count;
+}
+
+Traversal transposeTraversal(RankedTensorType type, ArrayRef<int64_t> perm) {
+  SmallVector<int64_t> strides(type.getRank());
+  int64_t stride = 1;
+  for (int64_t i = type.getRank(); i-- > 0;) {
+    strides[i] = stride;
+    stride *= type.getDimSize(i);
+  }
+  Traversal runs;
+  for (int64_t axis : llvm::reverse(perm)) {
+    int64_t extent = type.getDimSize(axis);
+    if (extent == 1)
+      continue;
+    if (!runs.empty() &&
+        strides[axis] == runs.back().first * runs.back().second)
+      runs.back().first *= extent;
+    else
+      runs.emplace_back(extent, strides[axis]);
+  }
+  return runs;
+}
+
+// A -> transpose(p) -> B -> reshape(s) -> C -> transpose(q) -> D.
+// B and C share a linear index. For each such index, compare the source
+// offset in A with the destination offset in D (the inverse of q).
+// Matching traversals prove that A and D differ only in shape, even when
+// the intervening views merge or split non-unit axes.
+class FoldReshapedTransposes final : public RewritePattern {
+public:
+  explicit FoldReshapedTransposes(MLIRContext *ctx)
+      : RewritePattern("tfl.transpose", 4, ctx) {}
+
+  LogicalResult matchAndRewrite(
+      Operation *op, PatternRewriter &rewriter) const override {
+    auto q = permutation(op);
+    if (failed(q))
+      return failure();
+    auto output = tensorType(op->getResult(0));
+    int64_t count = checkedElementCount(output);
+    if (count < 0)
+      return failure();
+    SmallVector<Operation *> views;
+    Operation *first = op->getOperand(0).getDefiningOp();
+    while (isOp(first, "tfl.reshape", 2)) {
+      auto view = tensorType(first->getResult(0));
+      if (!view || !first->getResult(0).hasOneUse() ||
+          view.getElementType() != output.getElementType() ||
+          checkedElementCount(view) != count)
+        return failure();
+      auto shape = indexVector(first->getOperand(1), view.getRank());
+      if (failed(shape) || !llvm::equal(*shape, view.getShape()))
+        return failure();
+      views.push_back(first);
+      first = first->getOperand(0).getDefiningOp();
+    }
+    auto p = permutation(first);
+    if (views.empty() || failed(p) || !first->getResult(0).hasOneUse())
+      return failure();
+    Value result = first->getOperand(0);
+    auto input = tensorType(result);
+    if (input.getElementType() != output.getElementType() ||
+        checkedElementCount(input) != count)
+      return failure();
+    SmallVector<int64_t> inverseQ(q->size());
+    for (auto [i, axis] : llvm::enumerate(*q))
+      inverseQ[axis] = i;
+    if (transposeTraversal(input, *p) != transposeTraversal(output, inverseQ))
+      return failure();
+
+    if (input != output) {
+      Value target = constant(rewriter, op->getLoc(), output.getShape());
+      result = createLayoutOp(rewriter, op->getLoc(), "tfl.reshape", output,
+          ValueRange{result, target});
+    }
+    rewriter.replaceOp(op, result);
+    for (Operation *view : views)
+      rewriter.eraseOp(view);
+    rewriter.eraseOp(first);
+    return success();
+  }
+};
+
 class CommuteSingletonReshape final : public RewritePattern {
 public:
   explicit CommuteSingletonReshape(MLIRContext *ctx)
@@ -1141,8 +1239,9 @@ LogicalResult cleanupLayouts(ModuleOp module, bool splitsOnly) {
   patterns.add<SliceLivePartitions>(module.getContext(), "tfl.split");
   patterns.add<SliceLivePartitions>(module.getContext(), "tfl.split_v");
   if (!splitsOnly)
-    patterns.add<FoldConvChannelShuffle, ComposeTransposes, CommuteWindowOrTile,
-        ComposeSlices, CommuteSingletonReshape, ReduceSingletonTranspose,
+    patterns.add<FoldConvChannelShuffle, ComposeTransposes,
+        FoldReshapedTransposes, CommuteWindowOrTile, ComposeSlices,
+        CommuteSingletonReshape, ReduceSingletonTranspose,
         HoistConcatSingletonReshapes, CommutePointwiseTranspose,
         CommutePadTranspose, CommutePointwiseReshape, CommuteSelectTranspose,
         SingletonGatherToReshape>(module.getContext());

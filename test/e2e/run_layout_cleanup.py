@@ -86,6 +86,31 @@ def singleton_view_cases(graph, rng):
                 graph.cases += 1
 
 
+def reshaped_transpose_cases(graph):
+    """Exercise merges, splits, resegmentation and observable side branches."""
+    for dtype in (np.float32, np.int32, np.int64, np.bool_):
+        for shape, p, views, q in (
+            ((1, 2, 3, 4), (0, 3, 1, 2), ((1, 4, 6), (4, 6)), (1, 0)),
+            ((6, 4), (1, 0), ((4, 2, 3),), (1, 2, 0)),
+            ((2, 3, 4, 5), (0, 3, 1, 2), ((2, 5, 12),), (0, 2, 1)),
+            ((2, 6, 3), (2, 0, 1), ((3, 4, 3),), (1, 2, 0)),
+            ((2, 3, 4), (2, 0, 1), ((4, 6), (4, 2, 3)), (1, 2, 0)),
+            # Equal extents but different source strides.
+            ((2, 2, 4), (2, 1, 0), ((4, 4),), (1, 0)),
+            # The reshape crosses a non-contiguous copy boundary.
+            ((2, 3, 4), (2, 0, 1), ((6, 4),), (1, 0)),
+            ((2, 3, 4), (2, 0, 1), ((4, 2, 3),), (2, 1, 0)),
+        ):
+            for shared in (None, 0, len(views)):
+                values = [transpose(graph, graph.input(shape, dtype), p)]
+                for view in views:
+                    values.append(graph.reshape(values[-1], view))
+                if shared is not None:
+                    graph.output(values[shared])
+                graph.output(transpose(graph, values[-1], q))
+                graph.cases += 1
+
+
 def make_graph():
     graph = Graph()
     rng = np.random.default_rng(173)
@@ -159,6 +184,7 @@ def make_graph():
         graph.output(transpose(graph, b, (1, 2, 0)))
         graph.cases += 1
     singleton_view_cases(graph, rng)
+    reshaped_transpose_cases(graph)
     return graph
 
 

@@ -449,6 +449,7 @@ clearer in TFL form:
 | Singleton transpose rank reduction | `Transpose -> Reshape` becomes a lower-rank `Reshape -> Transpose`, or just a `Reshape` | The reshape only removes unit axes, the transpose has one use, and remaining axis identities are preserved; the replacement transpose is rank four or lower |
 | Concat view hoisting | Branch-local singleton reshapes, optionally followed by transposes that only move unit axes, become one reshape after a lower- or equal-rank `Concat` | At least two single-use branches, matching copy boundaries and source axes, static positive shapes, and no fused activation; no real dimension is split, merged, or reordered |
 | Adjacent transpose composition | Compose two permutations into one transpose, or bypass inverse permutations | Valid permutations and matching physical types; a nonidentity composition requires a single-use intermediate |
+| Transposes across merged or split axes | Replace two transposes separated by one or more reshapes with a direct reshape, or bypass the chain if the type is unchanged | Static shapes, constant permutations and reshape targets, single-use intermediates, and identical linear element order as proven by comparing contiguous runs and strides |
 | Pointwise layout motion | Move a transpose through FP32 pointwise arithmetic or activation and cancel matching input transposes | Static ranks at most four, right-aligned broadcasting remapped by axis identity, preserved operand order and activation attributes, no duplicated computation, fewer layout copies, and no increase in view count |
 | Pointwise singleton views | Move a singleton-only reshape through pointwise computation and bypass matching operand reshapes | Broadcast axes and inferred output rank remain valid, no real dimensions are split or merged, ranks at most four, and a strict reduction in view count |
 | Padding layout round trip | `Transpose -> Pad/PadV2 -> inverse Transpose` becomes reordered padding | Static FP32 ranks at most four, nonnegative constant paddings, exact output shape, preserved scalar fill value, and a single-use padding result |
@@ -553,10 +554,10 @@ optimizer. Run it with `--help` for converter and work-directory options.
 Concat/Slice uses, and static-mask selection against NumPy across ranks 1–5,
 both layouts, and both TFL optimizer settings, including overflow fallbacks and
 bitwise preservation of floating-point exceptional values and signed zero.
-`test/e2e/run_layout_cleanup.py` checks local transpose, slice, tile, and
-singleton-view rewrites with an independent element-copy oracle, including
-equal-sized axes, shared branches, both layouts, optional TFL optimization,
-and runtime delegation.
+`test/e2e/run_layout_cleanup.py` checks transpose, slice, tile, and reshape
+rewrites with an independent element-copy oracle. Cases cover singleton
+axes, merged and split dimensions, equal-sized axes, shared branches, both
+layouts, optional TFL optimization, and runtime delegation.
 `test/e2e/run_pointwise_layouts.py` checks pointwise broadcasting, scalar ranks,
 unit-axis views, shared branches, repeated operands, fused activations, and
 padding against NumPy in both layouts, with and without downstream optimization
