@@ -2,53 +2,68 @@
 
 # Compiler Optimizations
 
-The ONNX-to-TFLite pipeline applies several semantics-preserving static graph
-transformations in addition to ordinary operator legalization. Their primary
-goals are to reduce unnecessary layout conversions, keep matrix operations at
-backend-friendly ranks, and replace expensive general tensor updates with
-simpler builtin operations when equivalence can be proven at compile time.
+The compiler uses static shapes, constant values, and ONNX axis semantics to
+remove tensor copies, reduce computation ranks, and select TFLite builtins.
+Some rewrites target backend compatibility rather than operator count. For
+example, replacing a partially used split with two slices adds an operator
+but removes outputs that some backends cannot handle.
 
-These transformations are separate from the optional TensorFlow/LiteRT TFL
-optimizer. They are implemented on the ONNX-MLIR side and therefore remain
-active when `--no-optimize-tfl` is used.
+## Optimization overview
+
+| Area | What can change |
+| --- | --- |
+| [Graph simplification](#graph-simplification) | Replace static sequences with tensor operations and avoid high-rank intermediates. |
+| [Layout optimization](#layout-optimization) | Propagate layouts and eliminate redundant transposes around views, slices, and tiles. |
+| [Transformers and matrix operations](#transformers-and-matrix-operations) | Pack projections, fold matrix transposes, and reduce batch rank. |
+| [Convolution](#convolution-rank-reduction) | Lower eligible Conv3D forms to Conv2D and fold channel shuffles into weights. |
+| [Indexing and updates](#indexing-and-tensor-updates) | Replace regular gathers and scatters with slices, fold indices, and simplify masks. |
+| [Recurrent networks](#recurrent-networks) | Unroll static sequences and combine compatible GRU projections. |
+| [Operator selection](#operator-selection-and-backend-compatibility) | Select embedding lookups, avoid unused split outputs, and handle wide depthwise convolutions. |
+| [Complementary optimization](#complementary-tfl-optimization) | Apply optional TensorFlow/LiteRT folding, fusion, and cleanup. |
 
 ## Optimization stages
 
-The relevant stages execute in this order:
+The sections below group rewrites by purpose. Their execution order is:
 
-```text
-ONNX Dialect MLIR
-    |
-    |  ONNX preprocessing and structural rewrites
-    v
-Rewritten ONNX Dialect MLIR
-    |
-    |  per-value layout analysis
-    |  layout encodings applied only in experimental mode
-    v
-Layout-annotated ONNX Dialect MLIR
-    |
-    |  full ONNX-to-TFL dialect conversion
-    v
-TFL Dialect MLIR
-    |
-    |  targeted TFL structural rewrites
-    v
-Locally optimized TFL Dialect MLIR
-    |
-    |  optional TensorFlow/LiteRT litert-opt pipeline
-    v
-Final TFL Dialect MLIR
-```
+1. **ONNX preprocessing.** After import, rewrite matching subgraphs while their
+   logical axes and ONNX semantics are explicit.
+2. **Layout analysis.** Infer physical axis orders in both modes. Only
+   `experimental` attaches inferred layouts to eligible tensor types.
+3. **Dialect conversion.** Lower ONNX operations to TFL operations, choosing
+   implementations based on shapes, attributes, and layout constraints.
+4. **Local TFL rewrites.** Simplify static indexing, then matrix and transformer
+   patterns, then local layouts and splits. The TFL IR is already optimized
+   at this point.
+5. **Optional LiteRT optimization and verified export.** By default, the driver
+   runs `litert-opt` before export. If the verified export still has unused
+   split outputs, the driver can [retry split cleanup](#post-export-split-check).
 
-The first four transformations occur inside
-`onnx-mlir-opt --convert-onnx-to-tfl`. The final `litert-opt` stage is enabled
-by default in the driver and can be disabled independently.
+Steps 1–4 run in `onnx-mlir-opt --convert-onnx-to-tfl`. The driver option
+`--no-optimize-tfl` keeps these steps and verified export, but skips both
+`litert-opt` and the post-export retry. See [Architecture](architecture.md)
+for the full pipeline and [Operator support](operator-support.md) for accepted
+ONNX configurations.
 
-## ONNX preprocessing
+## Graph simplification
 
-Preprocessing runs before dialect conversion, while ONNX operation semantics
-and logical axes are still explicit.
+### Static sequence canonicalization
+
+A statically shaped `SplitToSequence -> SequenceAt` chain with constant split
+sizes and position can be replaced with an ordinary tensor `Split`. Scalar or
+vector split specifications, negative constant positions, and `keepdims`
+semantics are validated before rewriting. This removes sequence values from
+graphs whose selected element is known at compile time.
+
+### High-rank static simplification
+
+ONNX preprocessing also simplifies selected high-rank forms:
+
+- a static prefix slice of a concatenation retains only contributing inputs;
+- singleton `Unsqueeze`/`Expand`/`Reshape` chains are rebuilt at a lower rank;
+- a recognized static convex-upsample composition is rebuilt from lower-rank
+  gather, matrix, reduction, and depth-to-space operations.
+
+These rewrites are shape-based and do not depend on exported node names.
 
 ### Group normalization rank reduction
 
@@ -61,80 +76,158 @@ runs during importer canonicalization and is also registered for direct
 ONNX-to-TFL conversion. It accepts ranks 2-5, positive groups dividing the
 channel count, `stash_type=1`, and matching constant or runtime parameters.
 
-### Static tensor-update recognition
+### Layer normalization without bias
 
-General scatter lowering can require coordinate construction, gathers, sparse
-updates, and several layout conversions. Statically provable update forms
-are replaced with `Slice` and `Concat`:
+For static rank-2 to rank-5 FP32 `LayerNormalization` over the last logical
+axis, the compiler can emit the normalization arithmetic directly. This
+requires a matching scale vector, `stash_type=1`, and unused statistics.
+When bias is omitted, the result ends at the scale multiplication. No zero
+bias, bias reshape, or final bias addition is needed. For rank-4 inputs, the
+scale may still need a reshape to broadcast along the correct physical axis.
 
-- `Transpose -> ScatterND -> inverse Transpose` is recognized when constant
-  indices describe one contiguous interval along a single logical axis.
-- `ScatterElements` is recognized as a slice update when constant indices
-  select the same contiguous interval for every other fully covered axis.
-- `ScatterND` is recognized when its constant coordinate tuples enumerate a
-  single-axis slab in row-major order, including complete trailing slices.
-  Full coverage becomes the updates tensor, with a reshape if needed.
+## Layout optimization
 
-The rewrite requires static shapes, FP32 data, `reduction="none"`, compatible
-update shapes, valid constant indices, and exact permutation relationships
-where transposes are involved. Negative coordinates are normalized before
-checking every tuple; holes, duplicates, reordered tuples, and partial coverage
-on multiple axes do not match. Irregular indices and reduction forms retain
-the general scatter lowering. A Slice contained in a single Concat operand
-bypasses the other operands without changing their other consumers.
+The default `legacy` mode uses a rank-based policy: rank-4 FP32
+activations are physically channels-last, while other ranks normally
+retain their ONNX order. The `experimental` mode enables conservative
+per-value layout propagation so non-convolutional regions do not have to
+inherit an image layout merely because a tensor has rank four. ONNX
+preprocessing, matrix-rank optimization, and TFL structural rewrites run in
+both modes; only the per-value layout encodings require `experimental`.
 
-The rewrite uses source overwrite semantics, not the floating-point identity
-`x + (u - x) = u`, which is unsafe under rounding and exceptional values.
-Direct copies preserve NaNs, infinities, and signed zeros.
+### Analysis model
 
-### Static coordinate selection
+The analysis records a physical-to-logical dimension permutation for each
+static ranked value. It uses:
 
-Unbatched FP32 `GatherND` with the same proven slab traversal becomes a Slice
-and, if necessary, a Reshape. At the TFL stage, valid constant multidimensional
-coordinates can also be linearized into rank-one indices for a rank-two
-`Gather`, with reshapes restoring the original output shape. Duplicate and
-irregular gather coordinates retain their ordering. Every coordinate is
-checked independently before linearization; dynamic indices, oversized
-inspection work, and unsupported shapes retain the existing lowering.
+- channels-last anchors for convolution and pooling regions;
+- identity-layout anchors for `MatMul` and `Gemm`;
+- exact propagation through `Transpose` and singleton-only reshape changes;
+- same-layout propagation through compatible elementwise operations;
+- axis-aware propagation through slice, concatenate, gather, scatter,
+  softmax, and reduction operations.
 
-Rank-two FP32/i32/i64 `GatherElements` can also eliminate a constant index table when
-every row selects a contiguous window. Fixed windows become a Slice. Repeating
-windows whose starting offset decreases by a constant step become two Reshapes
-and two Slices: the flattened row stride is reduced by that step. The rewrite
-checks every normalized index, complete row-block coverage, bounds, and i32
-shape limits, and limits the copied intermediate to twice the output size.
-It does not change floating-point arithmetic or add runtime index
-generation. Irregular, runtime, higher-rank, and partially covered cases retain
-the existing gather paths. This can trade a few inexpensive layout operations
-for much smaller constants; runtime performance still requires measurement.
+Unconstrained connected components receive an identity basis and are then
+propagated to a fixed point. Conflicting requirements are recorded rather than
+silently choosing one layout.
 
-For runtime `GatherElements`, an explicit index broadcast that repeats the
-same index across each complete trailing slice becomes a row `Gather`.
-Indices shared across all batch prefixes use `batch_dims=0`; fully specified
-per-prefix indices use a rank-three view and `batch_dims=1`. Normalization of
-negative indices happens on the compact indices, retaining their integer
-width. Partial slices, partially broadcast batch prefixes, and channel-varying
-indices retain the general lowering. Shared index broadcasts remain available
+### When inferred layouts are used
+
+Layout information is attached to tensor types only when the value's defining
+operation and every consumer have migrated layout-aware lowering. Equal-layout
+operation groups must be complete and consistent; otherwise their encodings
+are removed and the established lowering path is used.
+
+Examples of layout-aware consumers include:
+
+| Category | Operations |
+| --- | --- |
+| Elementwise | Common unary and binary FP32 operations, including activation functions |
+| Matrix | `MatMul`, `Gemm` |
+| Convolutional | Rank-4 `Conv`, `AveragePool`, and single-output `MaxPool` |
+| Shape and view | `Reshape`, `Squeeze`, `Unsqueeze`, `Transpose` |
+| Axis-sensitive tensor | `Concat`, `Slice`, `Softmax`, `Gather`, `GatherElements`, `GatherND`, `ScatterElements`, `ScatterND` |
+| Reduction | `ReduceMean`, `ReduceMax`, `ReduceSum` |
+
+Lowering maps logical ONNX axes to physical TFL axes. Singleton-only reshape,
+squeeze, and unsqueeze operations remain zero-copy whenever the inferred input
+and output layouts agree. A logical transpose whose effect is already carried
+by the type encoding is removed. Operations that require a fixed physical
+layout receive explicit boundary conversions only where needed.
+
+For rank-four FP32 arithmetic and Min/Max, lower-rank operands broadcast along
+the logical ONNX suffix axes even when either operand has a permuted physical
+layout. Lowering orders the existing operand axes and inserts only the needed
+singleton dimensions. Reordering singleton axes requires only a reshape;
+non-singleton axis changes use a transpose. This handles permutations that
+move the logical batch axis, without expanding data or introducing rank-five
+intermediates, and retains the established legacy broadcast lowering.
+
+All experimental graph inputs and outputs retain their logical ONNX axis
+order, including rank four and values lowered through the legacy fallback.
+Boundary conversions are materialized when a non-identity permutation reaches
+an entry argument or returned value; internal optimized layouts are retained.
+Rank-4 FP32 public types carry explicit identity encodings so the implicit
+NHWC fallback cannot change the interface. Checks compare axis permutations,
+not just shapes, so equal-sized axes cannot hide data reordering. Direct
+input/output aliases and signature port ordering are preserved. Legacy mode
+continues to expose rank-4 FP32 boundaries as NHWC.
+
+### Transposes and reshapes
+
+A reshape preserves linear element order. A transpose generally does not.
+For example, the following two transposes cancel across a change of rank:
+
+```text
+Before: [1,48,48,128]  -> Transpose [0,3,1,2] -> [1,128,48,48]
+                       -> Reshape              -> [128,2304]
+                       -> Transpose [1,0]      -> [2304,128]
+
+After:  [1,48,48,128]  -> Reshape              -> [2304,128]
+```
+
+For each output element `[s,c]`, both paths read input `[0,s//48,s%48,c]`
+using integer division. Matching element counts alone would not prove this.
+
+- **Adjacent transposes:** Compose valid permutations, bypassing an inverse
+  pair. A nonidentity composition requires a single-use intermediate.
+- **Unit axes:** Across a reshape that only inserts or removes size-one axes,
+  track the identities of the remaining axes. The chain needs at most one
+  transpose and a reshape. A transpose followed by removal of unit axes can
+  also move after the reshape to operate at rank four or lower.
+- **Merged or split axes:** For one or more reshapes between transposes,
+  compare contiguous runs and strides. Only identical linear element order
+  permits a direct reshape, or a bypass if the types match. This rule needs
+  static shapes, constant permutations and reshape targets, and single-use
+  intermediates.
+
+### Tiles and slices
+
+For a constant permutation `P` and its inverse, the compiler can remap the
+parameters of the middle operation instead of moving tensor data:
+
+```text
+Transpose(P) -> Tile(repeats)       -> Transpose(inverse P)  => Tile(repeats')
+Transpose(P) -> Slice(begin, size)  -> Transpose(inverse P)  => Slice(begin', size')
+```
+
+The middle result must have one use. The compiler checks the constant
+parameters against the physical dimensions, including positive repeat counts,
+i32 bounds, and exact output shapes. A shared input transpose remains available
 to other consumers.
 
-Constant-index rules only consume constants available at their respective stages.
-Coordinates that become constant later in TensorFlow/LiteRT optimization are
-not automatically revisited by the ONNX-MLIR-side rewrites.
+Two consecutive static `Slice` operations can also combine by adding their
+start offsets and keeping the second window's **resolved** size. For example,
+`x[2:8][3:]` becomes `x[5:8]`, not `x[5:]`. A size of `-1` refers to the end
+of the first window. Other users of that window keep their original slice.
 
-### Statically padded suppression
+### Moving layout changes through other operations
 
-A bounded `NonMaxSuppression` consumer can be replaced only when its complete
-indexing and scatter graph proves a fixed number of slots per batch and class.
-The rewrite preserves untouched padding, score thresholds, strict IoU
-comparison, and deterministic index tie-breaking. Independently observable
-variable-length results prevent this rewrite.
+- **Pointwise arithmetic and activations:** Move transposes through FP32
+  operations of rank at most four when this reduces copies without adding
+  views. Preserve operand order, activation attributes, and broadcast axes.
+  Move singleton-only reshapes only when the view count decreases.
+- **Concat:** Hoist matching singleton reshapes from at least two single-use
+  branches, optionally bypassing transposes that move only unit axes. The
+  copy boundaries and source axes must agree, with no fused activation.
+- **Padding:** Replace inverse transposes around `Pad` or `PadV2` with
+  reordered nonnegative constant paddings. Require static FP32 tensors of
+  rank at most four, an exact output shape, and a single-use padding result.
+  Preserve the scalar fill value.
+- **Selection:** Move a transpose through a single-use `SelectV2` of rank at
+  most four only if each operand can be viewed in the target layout without
+  reordering non-unit axes and broadcasting still produces the exact output.
+  Preserve shared producers. Keeping the selection instead of multiplying by
+  a mask preserves NaNs, infinities, and signed zeros.
 
-Coordinates are extracted directly, small pairwise overlap tables are shared
-across classes, and masked scores are updated between unrolled selections.
-Self-removal is explicit even for degenerate boxes. Quadratic workspace is
-bounded; larger inputs retain linear-workspace selection. The result uses
-static builtin operations of rank at most three, without runtime loops or a
-substitution of native NMS kernels with different boundary behavior.
+### Layout diagnostics
+
+Use `--layout-diagnostics summary` for aggregate results or
+`--layout-diagnostics values` to inspect individual values. Both are read-only
+and work in either mode. See the [layout policy](layout.md) and
+[layout selection guide](convert-model.md#layout-selection).
+
+## Transformers and matrix operations
 
 ### Transformer projection packing
 
@@ -152,6 +245,21 @@ view operations:
 Both forms require a static rank-3 FP32 input, exactly three compatible
 branches, consistent head width and batch/sequence dimensions, and the
 expected single-use projection chains.
+
+For example, the second form packs the output columns of three weight
+matrices. The head counts may differ as long as the head width agrees.
+
+```text
+Before: X -> MatMul(Wq) -> Reshape -> Transpose -> Q
+        X -> MatMul(Wk) -> Reshape -> Transpose -> K
+        X -> MatMul(Wv) -> Reshape -> Transpose -> V
+
+After:  X -> MatMul([Wq | Wk | Wv]) -> Reshape -> Transpose
+          -> Split(head axis) -> Q, K, V
+```
+
+Packing reduces the number of matrix invocations, not the number of
+multiply-adds. The weights are joined at compile time.
 
 ### Shared projections across a batch partition
 
@@ -190,170 +298,77 @@ exact erf-GELU with an approximation or accept nearby coefficients. Fused and
 expanded floating-point kernels need not be bitwise identical, so numerical
 regression uses explicit error tolerances.
 
-### Static sequence canonicalization
+### Matrix and batch-rank optimization
 
-A statically shaped `SplitToSequence -> SequenceAt` chain with constant split
-sizes and position can be replaced with an ordinary tensor `Split`. Scalar or
-vector split specifications, negative constant positions, and `keepdims`
-semantics are validated before rewriting. This removes sequence values from
-graphs whose selected element is known at compile time.
+During lowering and subsequent TFL cleanup, the compiler checks two patterns:
 
-### High-rank static simplification
+- Rank-5 and higher `MatMul` inputs are collapsed to rank-3 `BatchMatMul` when every
+  leading batch dimension is positive, static, and identical across both
+  operands and the result. The result is reshaped back afterward. Rank-5
+  broadcasted batch dimensions retain the general form; higher-rank broadcasts
+  are rejected when they cannot be reduced safely. Rank-4 inputs remain native
+  because flattening them can be slower on capable backends.
+- If constant permutations compose to a swap of just the last two axes,
+  `BatchMatMul` can absorb the transposes into `adj_x` or `adj_y`.
+  Compatible batch-flattening reshapes are rebuilt directly at rank three.
 
-Existing preprocessing also handles selected shape-proven high-rank forms:
+For example, when both operands have the same three batch dimensions,
+two input reshapes flatten them to a single batch of 24 matrices:
 
-- a static prefix slice of a concatenation retains only contributing inputs;
-- singleton `Unsqueeze`/`Expand`/`Reshape` chains are rebuilt at a lower rank;
-- a recognized static convex-upsample composition is rebuilt from lower-rank
-  gather, matrix, reduction, and depth-to-space operations.
-
-These rewrites are shape-based and do not depend on exported node names.
-
-## Per-value layout optimization
-
-The default `legacy` mode preserves the established rank-based policy: rank-4
-FP32 activations are physically channels-last, while other ranks normally
-retain their ONNX order. The `experimental` mode enables conservative
-per-value layout propagation so non-convolutional regions do not have to
-inherit an image layout merely because a tensor has rank four. ONNX
-preprocessing, matrix-rank optimization, and TFL structural rewrites run in
-both modes; only the per-value layout encodings require `experimental`.
-
-### Analysis model
-
-The analysis records a physical-to-logical dimension permutation for each
-static ranked value. It uses:
-
-- channels-last anchors for convolution and pooling regions;
-- identity-layout anchors for `MatMul` and `Gemm`;
-- exact propagation through `Transpose` and singleton-only reshape changes;
-- same-layout propagation through compatible elementwise operations;
-- axis-aware propagation through slice, concatenate, gather, scatter,
-  softmax, and reduction operations.
-
-Unconstrained connected components receive an identity basis and are then
-propagated to a fixed point. Conflicting requirements are recorded rather than
-silently choosing one layout.
-
-### Conservative activation
-
-Layout information is attached to tensor types only when the value's defining
-operation and every consumer have migrated layout-aware lowering. Equal-layout
-operation groups must be complete and consistent; otherwise their encodings
-are removed and the established lowering path is used.
-
-Current layout-aware consumers include:
-
-| Category | Operations |
-| --- | --- |
-| Elementwise | Common unary and binary FP32 operations, including activation functions |
-| Matrix | `MatMul`, `Gemm` |
-| Convolutional | Rank-4 `Conv`, `AveragePool`, and single-output `MaxPool` |
-| Shape and view | `Reshape`, `Squeeze`, `Unsqueeze`, `Transpose` |
-| Axis-sensitive tensor | `Concat`, `Slice`, `Softmax`, `Gather`, `GatherElements`, `GatherND`, `ScatterElements`, `ScatterND` |
-| Reduction | `ReduceMean`, `ReduceMax`, `ReduceSum` |
-
-Lowering maps logical ONNX axes to physical TFL axes. Singleton-only reshape,
-squeeze, and unsqueeze operations remain zero-copy whenever the inferred input
-and output layouts agree. A logical transpose whose effect is already carried
-by the type encoding is removed. Operations that require a fixed physical
-layout receive explicit boundary conversions only where needed.
-
-For rank-four FP32 arithmetic and Min/Max, lower-rank operands broadcast along
-the logical ONNX suffix axes even when either operand has a permuted physical
-layout. Lowering orders the existing operand axes and inserts only the needed
-singleton dimensions. Reordering singleton axes requires only a reshape;
-non-singleton axis changes use a transpose. This handles permutations that
-move the logical batch axis, without expanding data or introducing rank-five
-intermediates, and retains the established legacy broadcast lowering.
-
-All experimental graph inputs and outputs retain their logical ONNX axis
-order, including rank four and values lowered through the legacy fallback.
-Boundary conversions are materialized when a non-identity permutation reaches
-an entry argument or returned value; internal optimized layouts are retained.
-Rank-4 FP32 public types carry explicit identity encodings so the implicit
-NHWC fallback cannot change the interface. Checks compare axis permutations,
-not just shapes, so equal-sized axes cannot hide data reordering. Direct
-input/output aliases and signature port ordering are preserved. Legacy mode
-continues to expose rank-4 FP32 boundaries as NHWC.
-
-### Diagnostics and selection
-
-Use the stable layout mode by default:
-
-```bash
-./build/bin/onnx-to-tflite model.onnx -o model.tflite \
-  --layout-mode legacy
+```text
+Before: [2,3,4,M,K] × [2,3,4,K,N] -> [2,3,4,M,N]
+After:  [24,M,K]    × [24,K,N]    -> [24,M,N] -> Reshape [2,3,4,M,N]
 ```
 
-Enable per-value propagation and print an aggregate analysis summary with:
+### Attention and activation layout cleanup
 
-```bash
-./build/bin/onnx-to-tflite model.onnx -o model.tflite \
-  --layout-mode experimental \
-  --layout-diagnostics summary
+- Collapse matching rank-4 and rank-3 attention views into one transpose
+  after checking the head, sequence, width, and flattened batch dimensions.
+- Remove inverse transposes around `GELU` or `Softmax`. For `Softmax`, the
+  normalized last axis must stay fixed; an intervening single-element FP32
+  scale without a fused activation is allowed.
+- Move constant broadcast additions before a transpose when the constant
+  can be reordered at compile time and the broadcast remains valid.
+- Replace a `BroadcastTo` and compatible views feeding `BatchMatMul` with a
+  singleton-batch operand. A bounded check verifies the exact linear index
+  mapping. Any scalar scaling stays on the unbroadcast source.
+
+## Convolution rank reduction
+
+### Selecting a convolution kernel
+
+Static FP32 Conv1D uses Conv2D with a singleton spatial dimension. For
+Conv3D, the compiler looks for a way to process two spatial axes at a time:
+
+- **Independent slices:** Fold a spatial axis into the batch when its kernel
+  extent and stride are one, its effective padding is zero, and its input
+  and output extents match. Any spatial axis can qualify.
+- **Full depth:** Merge depth into channels if the kernel covers the entire
+  input depth and produces one depth position.
+- **Tiled depth:** Fold output-depth windows into batch and kernel depth into
+  channels if the depth stride equals the depth kernel and the windows tile
+  the input exactly.
+
+The last two forms require one group, unit depth dilation, and no depth
+padding. Other supported forms retain native Conv3D.
+
+For example, with a `(1,3,3)` kernel and independent depth slices, each
+batch/depth pair is one image. The compiler changes layout as needed:
+
+```text
+Before: [N,C,D,H,W]   -> Conv3D -> [N,M,D,H',W']
+After:  [N*D,H,W,C]   -> Conv2D -> [N*D,H',W',M] -> restore [N,M,D,H',W']
 ```
 
-`--layout-diagnostics values` also prints the inferred layout for each value
-and is intended for compiler debugging. Diagnostics are read-only and can be
-used with either layout mode.
-
-## ONNX-to-TFL lowering optimizations
-
-These transformations are applied during dialect conversion, after ONNX
-preprocessing and layout analysis have completed.
-
-### Constant embedding table selection
-
-An axis-zero `Gather` from an immutable FP32 matrix `[V,D]` can use the
-builtin `EmbeddingLookup` when `D >= 128`, its indices are runtime i32/i64
-tensors, and its static shapes fit the runtime's integer limits. Negative
-axes are normalized before matching. The width threshold is a conservative
-operator-selection policy, not a claim that all wide tables are learned
-embeddings. Narrow tables, runtime data, other axes and data types, constant
-indices, and empty or oversized shapes retain their existing lowering.
-
-Indices are flattened to rank one and converted to i32. Before narrowing i64,
-values outside `[-V,V)` are mapped to out-of-range sentinels so truncation
-cannot turn an invalid lookup into a valid row. Negative-index normalization
-also avoids overflow in unselected arithmetic branches. The result is reshaped
-and layout-converted as needed, preserving both layout modes' public contracts.
-If an integer maximum with a nonnegative constant proves indices nonnegative,
-the redundant negative-index normalization is omitted; upper-bound protection
-before i64 narrowing is retained.
-The original weight buffer is reused; matching does not inspect or copy its
-elements. Existing constant folding and static indexing rewrites run first.
-
-This selects a builtin with hybrid quantized-table support; it does not
-quantize weights. Generated tables remain FP32. Subsequent weight quantization
-requires compatible tooling and separate numerical validation. Additional
-index casts or reshapes can increase operator count, so latency should be
-measured on the intended runtime rather than inferred from graph size.
-
-### Convolution rank reduction
-
-Convolution lowering selects the lowest exact implementation rank that can be
-proved from static shapes and attributes. This lets several common volumetric
-forms use the more widely supported TFL Conv2D operator.
-
-| Source form | TFL implementation | Required conditions |
-| --- | --- | --- |
-| Conv1D | Conv2D with one singleton spatial dimension | Static rank-3 FP32 tensors and supported padding, stride, dilation, and grouping |
-| Conv3D with a removable spatial axis | Conv2D after folding that axis into the batch dimension | The selected kernel extent and stride are one, the axis has no effective padding, and its input and output extents are equal |
-| Full-depth Conv3D | Conv2D after merging input depth and channels | Group count is one, depth dilation is one, the depth kernel covers the complete input depth without depth padding, and the result has one depth position |
-| Nonoverlapping tiled-depth Conv3D | Batched Conv2D after folding output-depth windows into batch and kernel depth into channels | Group count is one, depth dilation is one, depth stride equals the depth kernel, there is no depth padding, and the windows tile the input depth exactly |
-| Other Conv3D forms | Native Conv3D | Correctness-preserving fallback when no rank-reduction proof applies |
-
-The removable-axis rule applies to any of the three spatial axes. This includes
-`(1, h, w)` kernels and more general forms with a singleton middle or trailing
-axis. A `(d, 1, 1)` kernel becomes a Conv2D with only one non-singleton spatial
-dimension, which is effectively a Conv1D computation.
+The same rule applies to a singleton middle or trailing kernel axis.
+A `(d,1,1)` kernel with a removable axis needs only one non-singleton
+spatial kernel dimension in Conv2D.
 
 The tiled-depth path can bypass a compatible rank-4 depth-major input chain
 and pack it directly with rank-4 transpose and reshape operations, avoiding a
 rank-5 or rank-6 activation before Conv2D. A following spatial-flatten and
 token-transpose chain is also folded into one metadata reshape when its shapes
-and permutations match exactly. Constant filter layout changes are folded
+and permutations match exactly. Constant filter layout changes can be folded
 into the stored weights by the optional TFL optimizer.
 
 Depthwise and grouped Conv1D or removable-axis Conv3D forms use the
@@ -362,118 +377,7 @@ standard builtin operation: its group count is inferred from input and filter
 channel dimensions. This avoids per-group splits, kernel invocations, and
 concatenation, and requires grouped-Conv2D support in the downstream backend.
 Non-reducible grouped Conv3D still uses split/convolve/concatenate around
-native Conv3D operations. Failed
-shape, grouping, padding, or output-extent checks simply disable rank
-reduction.
-
-FP32 depthwise convolutions with more than 4,832 output channels use a single
-builtin Conv2D instead of DepthwiseConv2D. This avoids a zero-step loop in
-affected native FP32 depthwise runtime kernels whose fixed accumulator holds
-4,832 values; it is a runtime compatibility policy, not a TFLite format limit.
-The group count is inferred from the input and OHWI filter shapes (or remains
-one for a single input channel). The policy applies to Conv1D, Conv2D, and
-removable-axis Conv3D lowering in both layout modes, including depth multipliers
-greater than one. For constant filters, the default TFL optimization stage
-folds filter reordering. Selecting this path introduces no per-group splitting,
-concatenation, or additional activation rank.
-Smaller depthwise convolutions retain their existing lowering. As with other
-grouped convolutions, the target backend must support implicit Conv2D groups;
-performance depends on its kernels and should be measured on that backend.
-
-### Matrix and batch-rank optimization
-
-Matrix lowering applies two conservative transformations:
-
-- Rank-5 and higher `MatMul` inputs are collapsed to rank-3 `BatchMatMul` when every
-  leading batch dimension is positive, static, and identical across both
-  operands and the result. The result is reshaped back afterward. Rank-5
-  broadcasted batch dimensions retain the general form; higher-rank broadcasts
-  are rejected when they cannot be reduced safely. Rank-4 inputs remain native
-  because flattening them can be slower on capable backends.
-- A constant transpose chain that only swaps the final two matrix dimensions
-  can be absorbed into the `adj_x` or `adj_y` attribute of `BatchMatMul`.
-  Compatible batch-flattening reshapes are rebuilt directly at rank three.
-
-Both transformations validate matrix dimensions, result shapes, permutation
-composition, integer bounds, and broadcasting behavior before changing the
-graph.
-
-### Static GRU projection packing
-
-Static FP32 GRUs can precompute input projections across all time steps by
-flattening time and batch into matrix rows. Update/reset gate projections and
-their sigmoid are combined, while the candidate gate remains separate to
-preserve both `linear_before_reset` equations. Constant row slices and an equal
-`Split` expose the results without introducing variable-split boundaries for
-each gate. Execution remains statically unrolled with ordinary TFL builtins;
-no recurrent, control-flow, or custom operator is introduced.
-
-The rewrite preserves direction, initial states, bias placement, clipping,
-and output ordering. Sequences shorter than three steps and projections above
-a 4 MiB aggregate FP32 storage budget retain the previous lowering. The budget
-limits the additional full-sequence projections, not total runtime memory.
-Numerical tests cover both layouts, both reset forms, all directions, and
-optional TFL optimization and runtime delegation. Floating-point matrix kernels
-may produce small rounding differences; speedups remain backend-dependent.
-
-### Equal-split selection
-
-Static splits with equal, positive output widths initially use the TFL `Split`
-builtin. Unequal or empty partitions use `SplitV`. Axis mapping follows the selected
-physical layout. This allows backends supporting equal splits to retain larger
-accelerated subgraphs without requiring variable-split support; performance
-still depends on the runtime and target hardware.
-
-Single-part LSTM input or state splits are bypassed when their sole output
-has exactly the input type and covers the entire split axis.
-
-The optional LiteRT optimizer can remove a consumer after lowering. If the
-exported main graph still contains partially used splits, the driver runs
-the split-only rewrite on the optimized MLIR and verifies a separate export.
-It keeps the original verified model if the second export fails or does not
-reduce the number of affected splits. Replacing one split with several
-slices can increase the operator count; the goal is backend compatibility.
-
-## TFL structural rewrites
-
-After full ONNX legalization, targeted rewrites simplify structures that are
-clearer in TFL form:
-
-| Pattern | Transformation | Required proof |
-| --- | --- | --- |
-| Softmax layout round trip | Eliminate inverse transpose chains around `Softmax`, including one intervening scalar `Mul` | Composed permutations are inverse, the normalized final axis is unchanged, and any scale has one FP32 element without fused activation |
-| GELU layout round trip | `Transpose -> GELU -> inverse Transpose` becomes `GELU` | Static FP32 types, exact inverse permutations, and matching shapes |
-| Attention head-layout chain | Multiple rank-4/rank-3 transpose and reshape views become one direct transpose | Exact head, sequence, width, flattened-batch shapes and composed permutations |
-| Broadcast add motion | A constant broadcast `Add` is moved before a transpose | The constant can be transposed at compile time and broadcast shapes remain valid |
-| Batch broadcast folding | `BroadcastTo` plus view operations feeding `BatchMatMul` becomes a singleton-batch operand | Leading source dimensions are singleton and the complete view chain preserves linear element order |
-| Singleton transpose rank reduction | `Transpose -> Reshape` becomes a lower-rank `Reshape -> Transpose`, or just a `Reshape` | The reshape only removes unit axes, the transpose has one use, and remaining axis identities are preserved; the replacement transpose is rank four or lower |
-| Concat view hoisting | Branch-local singleton reshapes, optionally followed by transposes that only move unit axes, become one reshape after a lower- or equal-rank `Concat` | At least two single-use branches, matching copy boundaries and source axes, static positive shapes, and no fused activation; no real dimension is split, merged, or reordered |
-| Adjacent transpose composition | Compose two permutations into one transpose, or bypass inverse permutations | Valid permutations and matching physical types; a nonidentity composition requires a single-use intermediate |
-| Transposes across merged or split axes | Replace two transposes separated by one or more reshapes with a direct reshape, or bypass the chain if the type is unchanged | Static shapes, constant permutations and reshape targets, single-use intermediates, and identical linear element order as proven by comparing contiguous runs and strides |
-| Pointwise layout motion | Move a transpose through FP32 pointwise arithmetic or activation and cancel matching input transposes | Static ranks at most four, right-aligned broadcasting remapped by axis identity, preserved operand order and activation attributes, no duplicated computation, fewer layout copies, and no increase in view count |
-| Pointwise singleton views | Move a singleton-only reshape through pointwise computation and bypass matching operand reshapes | Broadcast axes and inferred output rank remain valid, no real dimensions are split or merged, ranks at most four, and a strict reduction in view count |
-| Padding layout round trip | `Transpose -> Pad/PadV2 -> inverse Transpose` becomes reordered padding | Static FP32 ranks at most four, nonnegative constant paddings, exact output shape, preserved scalar fill value, and a single-use padding result |
-| Masked layout motion | Move a transpose through `SelectV2`, bypass compatible index-free broadcasts, and cancel operand transposes | Static ranks at most four; every operand becomes a view without reordering non-unit axes; exact broadcast/output shape; a single-use selection result; shared operand producers remain intact |
-| Partially used `Split` / `SplitV` | Replace the split with one `Slice` per used partition, shared by all its consumers. Model outputs count as uses. Fully used splits are unchanged. | Static FP32 input of rank 1–5, constant physical axis and known widths, exact partition coverage and result shapes, and nonempty used partitions. Offsets include skipped partitions. |
-| Singleton-axis selection | Scalar-index `Gather` becomes a reshape | Constant index zero, selected extent one, `batch_dims=0`, and exact physical output shape/type; unchecked runtime indices and vector indices do not match |
-
-The broadcast-folding proof checks the exact linear index mapping for bounded
-static tensors. Optional scalar scaling is retained on the unbroadcast source.
-
-Masked selection stays a selection, not multiplication by a numeric mask, so
-the rewrite preserves NaNs, infinities, and signed zeros without changing
-arithmetic. A mask requiring a new physical transpose does not match.
-
-### Bounded integer division
-
-A bounded analysis of constants, integer widening casts, views, and Min/Max
-can prove `0 <= a <= A < INT32_MAX` and `b >= 1`. In that case, int64 division
-uses the exact identity `a / b = a / min(b, A + 1)`: operands fit int32,
-integer division computes the quotient, and an int64 cast restores the result
-type. No range is assumed for graph inputs. Unproven bounds, negative
-dividends, or an unrepresentable cap retain the existing general int64
-division path; division-by-zero and quotient-overflow domain restrictions
-remain unchanged.
+native Conv3D operations.
 
 ### Convolution channel-to-spatial shuffle
 
@@ -487,6 +391,86 @@ and constant-filter copying is bounded. Runtime filters, grouped/depthwise
 convolutions, shared intermediate results, and different shuffle orders are
 left unchanged. The transformation preserves the convolution's attributes and
 does not introduce higher-rank activations or custom operations.
+
+## Indexing and tensor updates
+
+### Static tensor-update recognition
+
+General scatter lowering can require coordinate construction, gathers, sparse
+updates, and several layout conversions. Statically provable update forms
+are replaced with `Slice` and `Concat`:
+
+- `Transpose -> ScatterND -> inverse Transpose` is recognized when constant
+  indices describe one contiguous interval along a single logical axis.
+- `ScatterElements` is recognized as a slice update when constant indices
+  select the same contiguous interval for every other fully covered axis.
+- `ScatterND` is recognized when its constant coordinate tuples enumerate a
+  single-axis slab in row-major order, including complete trailing slices.
+  Full coverage becomes the updates tensor, with a reshape if needed.
+
+The rewrite requires static shapes, FP32 data, `reduction="none"`, compatible
+update shapes, valid constant indices, and exact permutation relationships
+where transposes are involved. Negative coordinates are normalized before
+checking every tuple; holes, duplicates, reordered tuples, and partial coverage
+on multiple axes do not match. Irregular indices and reduction forms retain
+the general scatter lowering.
+
+For example, with `X` of shape `[8,C]` and `U` of shape `[2,C]`, the
+constant coordinates below overwrite two complete rows:
+
+```text
+Before: ScatterND(X, [[2], [3]], U, reduction="none")
+After:  Concat(X[0:2], U, X[4:8], axis=0)
+```
+
+The two slices read only the unchanged rows. Reversing the coordinates
+would change the order of the updates and invalidate this rewrite.
+
+The rewrite uses source overwrite semantics, not the floating-point identity
+`x + (u - x) = u`, which is unsafe under rounding and exceptional values.
+Direct copies preserve NaNs, infinities, and signed zeros.
+
+### Static coordinate selection
+
+Unbatched FP32 `GatherND` with the same proven slab traversal becomes a Slice
+and, if necessary, a Reshape. At the TFL stage, valid constant multidimensional
+coordinates can also be linearized into rank-one indices for a rank-two
+`Gather`, with reshapes restoring the original output shape. Duplicate and
+irregular gather coordinates retain their ordering. Every coordinate is
+checked independently before linearization; dynamic indices, oversized
+inspection work, and unsupported shapes retain the existing lowering.
+
+If constant `GatherND` coordinates visit every element exactly once in
+logical row-major order, lowering can use a reshape with any necessary layout
+conversions. A scalar `Gather` at constant index zero on a size-one axis can
+also become a reshape when `batch_dims=0` and the physical output type matches.
+A vector index does not qualify for this scalar rule.
+
+### Compact GatherElements
+
+Rank-two FP32/i32/i64 `GatherElements` can also eliminate a constant index table when
+every row selects a contiguous window. Fixed windows become a Slice. Repeating
+windows whose starting offset decreases by a constant step become two Reshapes
+and two Slices: the flattened row stride is reduced by that step. The rewrite
+checks every normalized index, complete row-block coverage, bounds, and i32
+shape limits, and limits the copied intermediate to twice the output size.
+It does not change floating-point arithmetic or add runtime index
+generation. Irregular, runtime, higher-rank, and partially covered cases retain
+the existing gather paths. This can trade a few inexpensive layout operations
+for much smaller constants; runtime performance still requires measurement.
+
+For runtime `GatherElements`, an explicit index broadcast that repeats the
+same index across each complete trailing slice becomes a row `Gather`.
+Indices shared across all batch prefixes use `batch_dims=0`; fully specified
+per-prefix indices use a rank-three view and `batch_dims=1`. Normalization of
+negative indices happens on the compact indices, retaining their integer
+width. Partial slices, partially broadcast batch prefixes, and channel-varying
+indices retain the general lowering. Shared index broadcasts remain available
+to other consumers.
+
+Constant-index rules only consume constants available at their respective stages.
+Coordinates that become constant later in TensorFlow/LiteRT optimization are
+not automatically revisited by the ONNX-MLIR-side rewrites.
 
 ### Static indices, slices, and masks
 
@@ -517,6 +501,158 @@ explicit rank, recursion, element-count, and work limits; exceeding a limit
 skips the optimization. Shape, axis, element-type, and broadcasting checks do
 not depend on model names or observed runtime inputs.
 
+### Bounded integer division
+
+A bounded analysis of constants, integer widening casts, views, and Min/Max
+can prove `0 <= a <= A < INT32_MAX` and `b >= 1`. In that case, int64 division
+uses the exact identity `a / b = a / min(b, A + 1)`: operands fit int32,
+integer division computes the quotient, and an int64 cast restores the result
+type. No range is assumed for graph inputs. Unproven bounds, negative
+dividends, or an unrepresentable cap retain the existing general int64
+division path; division-by-zero and quotient-overflow domain restrictions
+remain unchanged.
+
+### Statically padded suppression
+
+A bounded `NonMaxSuppression` consumer can be replaced only when its complete
+indexing and scatter graph proves a fixed number of slots per batch and class.
+The rewrite preserves untouched padding, score thresholds, strict IoU
+comparison, and deterministic index tie-breaking. Independently observable
+variable-length results prevent this rewrite.
+
+Coordinates are extracted directly, small pairwise overlap tables are shared
+across classes, and masked scores are updated between unrolled selections.
+Self-removal is explicit even for degenerate boxes. Quadratic workspace is
+bounded; larger inputs retain linear-workspace selection. The result uses
+static builtin operations of rank at most three, without runtime loops or a
+substitution of native NMS kernels with different boundary behavior.
+
+## Recurrent networks
+
+### Static LSTM unrolling
+
+For supported FP32 `LSTM` configurations with a fixed sequence length, the
+compiler emits the time steps explicitly. At each step, two `BatchMatMul`
+operations project the input and previous hidden state into four gate blocks.
+The graph adds the bias, applies optional clipping to the gate inputs, and
+splits the blocks for `Logistic` and `Tanh`. Elementwise multiplications and
+additions update the states. `Pack` restores sequence and direction order.
+
+A one-part input or state split is bypassed if its result has exactly the
+input type and spans the full axis. Gate splits that later lose consumers
+are eligible for [split cleanup](#partially-used-splits). Unrolling avoids
+`While` and `TensorList` operations, but graph size grows with sequence length.
+
+### Static GRU projection packing
+
+Static FP32 GRUs can precompute input projections across all time steps by
+flattening time and batch into matrix rows. Update/reset gate projections and
+their sigmoid are combined, while the candidate gate remains separate to
+preserve both `linear_before_reset` equations. Constant row slices and an equal
+`Split` expose the results without introducing variable-split boundaries for
+each gate. Execution remains statically unrolled with ordinary TFL builtins;
+no recurrent, control-flow, or custom operator is introduced.
+
+The rewrite preserves direction, initial states, bias placement, clipping,
+and output ordering. Sequences shorter than three steps and projections above
+a 4 MiB aggregate FP32 storage budget retain the previous lowering. The budget
+limits the additional full-sequence projections, not total runtime memory.
+Numerical tests cover both layouts, both reset forms, all directions, and
+optional TFL optimization and runtime delegation. Floating-point matrix kernels
+may produce small rounding differences; speedups remain backend-dependent.
+
+## Operator selection and backend compatibility
+
+### Constant embedding table selection
+
+An axis-zero `Gather` from an immutable FP32 matrix `[V,D]` can use the
+builtin `EmbeddingLookup` when `D >= 128`, its indices are runtime i32/i64
+tensors, and its static shapes fit the runtime's integer limits. Negative
+axes are normalized before matching. The width threshold is a conservative
+operator-selection policy, not a claim that all wide tables are learned
+embeddings. Narrow tables, runtime data, other axes and data types, constant
+indices, and empty or oversized shapes retain their existing lowering.
+
+Indices are flattened to rank one and converted to i32. Before narrowing i64,
+values outside `[-V,V)` are mapped to out-of-range sentinels so truncation
+cannot turn an invalid lookup into a valid row. Negative-index normalization
+also avoids overflow in unselected arithmetic branches. The result is reshaped
+and layout-converted as needed, preserving both layout modes' public contracts.
+If an integer maximum with a nonnegative constant proves indices nonnegative,
+the redundant negative-index normalization is omitted; upper-bound protection
+before i64 narrowing is retained.
+
+The original weight buffer is reused; matching does not inspect or copy its
+elements. Indices that are already constant follow the static gather path.
+
+This selects a builtin with hybrid quantized-table support; it does not
+quantize weights. Generated tables remain FP32. Subsequent weight quantization
+requires compatible tooling and separate numerical validation. Additional
+index casts or reshapes can increase operator count, so latency should be
+measured on the intended runtime rather than inferred from graph size.
+
+### Equal-split selection
+
+ONNX `Split` initially lowers to TFL `Split` for equal, positive widths and
+`SplitV` for unequal or empty partitions. The axis follows the physical layout.
+Backends that only support equal splits can then accelerate eligible cases.
+
+### Partially used splits
+
+Some backends require every result of `SPLIT` or `SPLIT_V` to have a consumer.
+The compiler emits one `SLICE` per used partition and shares it across that
+partition's consumers. A model output counts as a use. Fully used splits
+stay intact.
+
+```text
+Before: SPLIT_V(X, widths=[2,3,4], axis=1) -> A, unused, C
+After:  A = X[:,0:2]
+        C = X[:,5:9]
+```
+
+The offset of `C` includes the skipped width of three. The rewrite checks
+static FP32 inputs of rank 1–5, a constant physical axis, known partition
+widths, exact coverage, and matching result shapes. A used partition must
+be nonempty. This rule also covers splits introduced by lowering.
+
+### Wide depthwise convolutions
+
+FP32 depthwise convolutions with more than 4,832 output channels use a single
+builtin Conv2D instead of DepthwiseConv2D. This avoids a zero-step loop in
+affected native FP32 depthwise runtime kernels whose fixed accumulator holds
+4,832 values; it is a runtime compatibility policy, not a TFLite format limit.
+The group count is inferred from the input and OHWI filter shapes (or remains
+one for a single input channel). The policy applies to Conv1D, Conv2D, and
+removable-axis Conv3D lowering in both layout modes, including depth multipliers
+greater than one. For constant filters, the default TFL optimization stage
+can fold filter reordering. This path introduces no per-group splitting,
+concatenation, or additional activation rank.
+
+Smaller depthwise convolutions retain their existing lowering. As with other
+grouped convolutions, the target backend must support implicit Conv2D groups;
+performance depends on its kernels and should be measured on that backend.
+
+## Complementary TFL optimization
+
+The default `litert-opt` pipeline runs `tfl-optimize-batch-matmul` and
+`tfl-optimize`, followed by `canonicalize`, `cse`, and `symbol-dce`. For
+example, an eligible rank-2 `BatchMatMul` with constant right-hand weights
+can become `FullyConnected`. Compatible bias and activation operations may
+then fuse into it. The exact result depends on the graph.
+
+### Post-export split check
+
+LiteRT folding can remove a consumer after the compiler's initial split
+cleanup. For example, folding a product with a zero initial cell state can
+leave an LSTM forget-gate output unused.
+
+With LiteRT optimization enabled, the driver checks the verified FlatBuffer's
+main graph for partially used splits. If any remain, it runs only the split
+rewrite on the optimized TFL IR and verifies a separate export. It accepts
+the candidate only if verification succeeds and fewer splits have unused
+outputs. Otherwise, it keeps the original verified export. This retry does
+not rerun the entire optimization pipeline.
+
 ## Safety and fallback behavior
 
 Layout and indexing rewrites preserve element mappings. Arithmetic recognition
@@ -536,44 +672,36 @@ If a proof fails, the pattern does not rewrite the graph. The operation then
 uses its established lowering or causes normal full-conversion failure if the
 configuration is unsupported.
 
-Post-lowering matrix and transformer rewriting uses existing and newly created
-`BatchMatMul` and `Transpose` roots. Subsequent local layout cleanup targets
-`Transpose`, `Slice`, `Reshape`, `Gather`, and `Concat` roots. Static index rewriting uses
-its own operation whitelist and evaluation budgets. Generic folding, constant
-CSE, and region simplification are disabled in these local phases so they do
-not become unbounded whole-module optimizers.
+The local TFL passes restrict which operations they visit. Static indexing
+has its own evaluation budgets. Matrix and transformer rewrites start at
+`BatchMatMul` and `Transpose`; layout cleanup also handles slices, reshapes,
+gathers, concatenations, and splits. These local passes disable general
+folding, constant common subexpression elimination, and region simplification.
 
-Regression coverage includes positive and negative structural matches,
-batch-rank reduction with and without broadcasting, layout diagnostics,
-layout-aware axis handling, static update recognition and fallback, complete
-MLIR legalization, FlatBuffer round trips, and end-to-end numerical checks.
-`test/e2e/run_transformer_rewrites.py` additionally checks split/bias and GELU
-forms across ranks 1–5, both layouts, and both settings of the optional TFL
-optimizer. Run it with `--help` for converter and work-directory options.
-`test/e2e/run_static_index_optimizations.py` checks index folding, shared
-Concat/Slice uses, and static-mask selection against NumPy across ranks 1–5,
-both layouts, and both TFL optimizer settings, including overflow fallbacks and
-bitwise preservation of floating-point exceptional values and signed zero.
-`test/e2e/run_layout_cleanup.py` checks transpose, slice, tile, and reshape
-rewrites with an independent element-copy oracle. Cases cover singleton
-axes, merged and split dimensions, equal-sized axes, shared branches, both
-layouts, optional TFL optimization, and runtime delegation.
-`test/e2e/run_pointwise_layouts.py` checks pointwise broadcasting, scalar ranks,
-unit-axis views, shared branches, repeated operands, fused activations, and
-padding against NumPy in both layouts, with and without downstream optimization
-and runtime delegation. Arithmetic checks use explicit tolerances; copy-only
-fixtures also exercise exceptional floating-point values.
-`test/e2e/run_index_layout_cleanup.py` covers compact broadcast row gathers,
-masked layout motion, singleton gathers, and proven integer-division bounds
-in both layouts, with TFL optimization and runtime delegation on/off. It
-checks partial-coverage fallbacks, shared uses, invalid indices, full-width
-integer boundaries, and bitwise preservation of copied floating-point data.
-Integer boundary cases use an exact integer oracle alongside ONNX Runtime.
-`test/e2e/run_static_padded_nms.py` checks padded suppression against ONNX Runtime
-across box formats, batches, classes, selection limits, threshold boundaries,
-ties, empty selections, degenerate boxes, both workspace paths, and rejected
-near-matches.
+## Regression testing
 
-See [Convert an ONNX model](convert-model.md) for the complete driver option
-reference and [Architecture](architecture.md) for the compiler and toolchain
-boundaries.
+MLIR tests check graph structure and rejected matches. The following
+end-to-end tests also exercise exported models. Links point to the source
+repository; use the revision matching your compiler when running tests.
+
+| Test | Selected coverage |
+| --- | --- |
+| [Layout cleanup](https://github.com/FlashUnlimited2019/onnx-mlir-to-tflite/blob/main/test/e2e/run_layout_cleanup.py) | Transposes, tiles, slices, merged or split axes, equal extents, and shared branches. |
+| [Pointwise layouts](https://github.com/FlashUnlimited2019/onnx-mlir-to-tflite/blob/main/test/e2e/run_pointwise_layouts.py) | Broadcasting, singleton views, padding, and fused activations. |
+| [Permuted broadcasts](https://github.com/FlashUnlimited2019/onnx-mlir-to-tflite/blob/main/test/e2e/run_permuted_broadcast.py) | Lower-rank operands and rank-4 permutations, including equal extents. |
+| [Transformer rewrites](https://github.com/FlashUnlimited2019/onnx-mlir-to-tflite/blob/main/test/e2e/run_transformer_rewrites.py) | Split bias placement and tanh-GELU recognition. |
+| [Layer normalization](https://github.com/FlashUnlimited2019/onnx-mlir-to-tflite/blob/main/test/e2e/run_layer_normalization.py) | Omitted, constant, and runtime bias across ranks 2–5. |
+| [Group normalization](https://github.com/FlashUnlimited2019/onnx-mlir-to-tflite/blob/main/test/e2e/run_group_normalization.py) | Rank reduction and channel parameters. |
+| [Convolution and projections](https://github.com/FlashUnlimited2019/onnx-mlir-to-tflite/blob/main/test/e2e/run_conv_projection_cleanup.py) | Channel shuffles and shared projections. |
+| [Wide depthwise convolution](https://github.com/FlashUnlimited2019/onnx-mlir-to-tflite/blob/main/test/e2e/run_wide_depthwise.py) | Kernel selection near the channel threshold and runtime compatibility. |
+| [Static updates](https://github.com/FlashUnlimited2019/onnx-mlir-to-tflite/blob/main/test/e2e/run_static_grid_updates.py) | Regular and irregular coordinates and exact copies of exceptional values. |
+| [Static indexing](https://github.com/FlashUnlimited2019/onnx-mlir-to-tflite/blob/main/test/e2e/run_static_index_optimizations.py) | Index folding, overflow, shared slices, and masks. |
+| [Index layout](https://github.com/FlashUnlimited2019/onnx-mlir-to-tflite/blob/main/test/e2e/run_index_layout_cleanup.py) | Broadcast gathers, masked selection, and integer division bounds. |
+| [Padded suppression](https://github.com/FlashUnlimited2019/onnx-mlir-to-tflite/blob/main/test/e2e/run_static_padded_nms.py) | Thresholds, ties, degenerate boxes, workspace limits, and rejected patterns. |
+| [GRU projections](https://github.com/FlashUnlimited2019/onnx-mlir-to-tflite/blob/main/test/e2e/run_gru_projections.py) | Reset equations, directions, and projection packing. |
+| [Embedding lookup](https://github.com/FlashUnlimited2019/onnx-mlir-to-tflite/blob/main/test/e2e/run_embedding_lookup.py) | Table selection, negative indices, and integer narrowing. |
+| [Split partitions](https://github.com/FlashUnlimited2019/onnx-mlir-to-tflite/blob/main/test/e2e/run_split_live_partitions.py) | Used and unused partitions before and after LiteRT optimization. |
+
+For a new model, [compare inference outputs](convert-model.md#numerical-validation)
+using the same layout mode as conversion. Measure latency on the intended
+backend: a smaller graph does not necessarily execute faster.
