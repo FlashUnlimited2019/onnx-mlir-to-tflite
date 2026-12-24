@@ -472,6 +472,43 @@ Constant-index rules only consume constants available at their respective stages
 Coordinates that become constant later in TensorFlow/LiteRT optimization are
 not automatically revisited by the ONNX-MLIR-side rewrites.
 
+### Grid sampling
+
+For rank-4 FP32 `GridSample`, the compiler can replace coordinate-based
+`GatherND` operations with ordinary `Gather` operations in both layout modes.
+It keeps all sampling intermediates at rank four or lower.
+
+- **Constant grid, bilinear with zero padding:** Check every batch and
+  position for the same separable coordinates `(x[column], y[row])`.
+  For in-bounds samples, precompute the
+  neighbor indices and fractions for each axis, then interpolate along width
+  and height separately. The coordinates need not be uniformly spaced. This
+  uses the supplied FP32 coordinates rather than reconstructing a resize grid.
+- **Unrestricted runtime grid, bilinear with zero padding:** Process
+  coordinate pairs together. Add two zero cells on each spatial side
+  of the feature map, clamp only the lookup addresses, and
+  flatten the padded map to a table of channel vectors. For padded width
+  `W`, the four neighbors have offsets `0`, `1`, `W`, and `W+1` from a
+  shared batch-aware index. Even distant out-of-bounds samples read padding
+  without crossing batch boundaries.
+- **Normalized runtime grid:** When the grid comes from `Tanh`, `Sigmoid`,
+  or a constant-bounded `Clip` within `[-1, 1]`, the compiler can use a
+  smaller border or omit it entirely. It follows only value-preserving
+  views and permutations when checking this range. Nearest sampling rounds
+  before adding the border offset to preserve ties to even. Bilinear and
+  nearest sampling need no periodic reflection within this interval.
+  Cubic sampling uses precomputed edge or reflection indices for the
+  discrete neighbors, or zero padding, and preserves the original order
+  of the 16 weighted samples.
+
+All paths check integer bounds. The constant path limits grid inspection
+and requires the horizontal intermediate to be no larger than the output.
+Runtime lookup tables are limited to 64 MiB. Padded copies are also
+limited to twice the output size, except for normalized grids with copies
+of at most 64 KiB. Unmatched cases retain the general lowering. See the
+[sampling regression tests](https://github.com/FlashUnlimited2019/onnx-mlir-to-tflite/blob/main/test/e2e/run_grid_sample_optimizations.py)
+for boundary, fallback, and rank checks.
+
 ### Static indices, slices, and masks
 
 A separate post-lowering phase works on physical TFL tensor shapes in both
