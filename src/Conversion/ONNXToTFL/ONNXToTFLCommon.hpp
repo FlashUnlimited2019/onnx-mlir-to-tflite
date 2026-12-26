@@ -65,6 +65,7 @@ void populateTFLMatMulPostLoweringPatterns(mlir::RewritePatternSet &);
 void populateTFLTransformerPostLoweringPatterns(mlir::RewritePatternSet &);
 mlir::LogicalResult optimizeTFLStaticIndexOperations(mlir::ModuleOp);
 mlir::LogicalResult optimizeTFLLocalLayouts(mlir::ModuleOp);
+mlir::LogicalResult optimizeTFLSampling(mlir::ModuleOp);
 void populateLoweringONNXSoftmaxOpToTFLPatterns(
     mlir::RewritePatternSet &, mlir::TypeConverter &);
 void populateLoweringONNXTopKOpToTFLPatterns(

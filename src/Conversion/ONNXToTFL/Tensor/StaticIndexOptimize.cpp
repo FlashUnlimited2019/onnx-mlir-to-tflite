@@ -207,14 +207,31 @@ std::optional<int64_t> nonnegativeUpperBound(
     auto bound = read(op->getOperand(0));
     return bound && *bound <= maximum ? bound : std::nullopt;
   }
-  if (name == "tfl.add" && op->getNumOperands() == 2 && hasNoActivation(op) &&
+  bool arithmetic =
+      (name == "tfl.add" || name == "tfl.mul") && hasNoActivation(op);
+  if ((arithmetic || name == "tfl.minimum" || name == "tfl.maximum") &&
+      op->getNumOperands() == 2 &&
       matchesBroadcast(op->getOperands(), info->type)) {
     for (Value input : op->getOperands())
       if (cast<RankedTensorType>(input.getType()).getElementType() !=
           info->type.getElementType())
         return std::nullopt;
     auto left = read(op->getOperand(0)), right = read(op->getOperand(1));
-    if (!left || !right || *left > maximum - *right)
+    // max(x, 0) has a known sign even when x is completely unknown.
+    // min(x, k) can then tighten the upper bound, but cannot prove the
+    // sign unless both operands are known nonnegative.
+    if (name == "tfl.maximum" && (left || right))
+      return std::max(left.value_or(maximum), right.value_or(maximum));
+    if (!left || !right)
+      return std::nullopt;
+    if (name == "tfl.minimum")
+      return std::min(*left, *right);
+    if (name == "tfl.mul") {
+      if (*left != 0 && *right > maximum / *left)
+        return std::nullopt;
+      return *left * *right;
+    }
+    if (*left > maximum - *right)
       return std::nullopt;
     return *left + *right;
   }
@@ -230,6 +247,49 @@ std::optional<int64_t> nonnegativeUpperBound(
   }
   return std::nullopt;
 }
+
+// Match an exact integer clamp, not a general mask or a floating-point
+// comparison (NaNs and signed zeros). Keep shared predicates intact.
+class FoldIntegerClamp final : public RewritePattern {
+public:
+  explicit FoldIntegerClamp(MLIRContext *context)
+      : RewritePattern("tfl.select_v2", 2, context) {}
+
+  LogicalResult matchAndRewrite(
+      Operation *op, PatternRewriter &rewriter) const override {
+    if (op->getNumOperands() != 3 || op->getNumResults() != 1 ||
+        op->getNumRegions() || op->getNumSuccessors())
+      return failure();
+    Value condition = op->getOperand(0), limit = op->getOperand(1),
+          x = op->getOperand(2);
+    auto cmp = condition.getDefiningOp();
+    auto result = getInfo(op->getResult(0));
+    auto pred = getInfo(condition);
+    auto bound = getIntegerConstant(limit);
+    if (!cmp || !condition.hasOneUse() || cmp->getNumOperands() != 2 ||
+        cmp->getNumResults() != 1 || cmp->getNumRegions() ||
+        cmp->getNumSuccessors() || cmp->getOperand(0) != x ||
+        cmp->getOperand(1) != limit || !bound || bound.getNumElements() != 1 ||
+        !result || result->type != x.getType() || result->type.getRank() > 4 ||
+        result->elements > std::numeric_limits<int32_t>::max() ||
+        getIntegerConstant(x) || bound.getElementType().isInteger(1) ||
+        bound.getElementType() != result->type.getElementType() || !pred ||
+        !pred->type.getElementType().isInteger(1) ||
+        pred->shape() != result->shape() ||
+        !matchesBroadcast(cmp->getOperands(), result->type))
+      return failure();
+    StringRef name = cmp->getName().getStringRef();
+    if (name != "tfl.less" && name != "tfl.greater")
+      return failure();
+    OperationState state(
+        op->getLoc(), name == "tfl.less" ? "tfl.maximum" : "tfl.minimum");
+    state.addOperands({x, limit});
+    state.addTypes(result->type);
+    rewriter.replaceOp(op, rewriter.create(state)->getResults());
+    rewriter.eraseOp(cmp);
+    return success();
+  }
+};
 
 class FoldNonnegativeIndexCheck final : public RewritePattern {
 public:
@@ -853,6 +913,23 @@ public:
 } // namespace
 
 LogicalResult optimizeTFLStaticIndexOperations(ModuleOp module) {
+  // Normalize clamps before looking through their downstream address
+  // arithmetic. A greedy rewrite of a distant user need not revisit a Less.
+  SmallVector<Operation *> clamps;
+  module.walk([&](Operation *op) {
+    if (op->getName().getStringRef() == "tfl.select_v2")
+      clamps.push_back(op);
+  });
+  RewritePatternSet normalize(module.getContext());
+  normalize.add<FoldIntegerClamp>(module.getContext());
+  GreedyRewriteConfig normalizeConfig;
+  normalizeConfig.setStrictness(GreedyRewriteStrictness::ExistingOps)
+      .setRegionSimplificationLevel(GreedySimplifyRegionLevel::Disabled)
+      .enableFolding(false)
+      .enableConstantCSE(false);
+  if (failed(applyOpPatternsGreedily(clamps,
+          FrozenRewritePatternSet(std::move(normalize)), normalizeConfig)))
+    return failure();
   auto budget = std::make_shared<FoldBudget>();
   RewritePatternSet patterns(module.getContext());
   patterns.add<FoldIntegerIndex, FoldUniformSelect>(

@@ -32,7 +32,8 @@ The sections below group rewrites by purpose. Their execution order is:
 3. **Dialect conversion.** Lower ONNX operations to TFL operations, choosing
    implementations based on shapes, attributes, and layout constraints.
 4. **Local TFL rewrites.** Simplify static indexing, then matrix and transformer
-   patterns, then local layouts and splits. The TFL IR is already optimized
+   patterns, then local layouts, splits and [weighted Gather sampling](#weighted-gather-sampling).
+   The TFL IR is already optimized
    at this point.
 5. **Optional LiteRT optimization and verified export.** By default, the driver
    runs `litert-opt` before export. If the verified export still has unused
@@ -517,6 +518,27 @@ of at most 64 KiB. Unmatched cases retain the general lowering. See the
 [sampling regression tests](https://github.com/FlashUnlimited2019/onnx-mlir-to-tflite/blob/main/test/e2e/run_grid_sample_optimizations.py)
 for boundary, fallback, and rank checks.
 
+### Weighted Gather sampling
+
+For a single-image FP32 feature map, a transpose followed by a reshape
+can produce a `[1,C,H*W]` table. A weighted sampling chain then gathers
+on the last axis and eventually restores NHWC. When all table consumers
+match, the compiler instead views the NHWC input as `[H*W,C]`, gathers
+contiguous rows on axis zero, and broadcasts each weight as `[N,1]`.
+This preserves the index sequence and the order of the weighted additions.
+Only closed, scalar-broadcast pointwise regions between reshapes can
+change orientation; observable intermediate shapes are preserved.
+
+For grouped correlations, the compiler can sample all channel groups
+together before reducing each group independently. The two channel splits
+must cover the groups in order, with identical spatial padding, sample
+indices, weights, and addition trees, and no extra consumers of the
+replaced branch results. For `D` samples per output position, `G` groups
+and `C` channels per group, the reduction operates on `[D,H*W,G,C]`
+along the last axis. This avoids a rank-five intermediate. The number of
+sampled elements and floating-point arithmetic operations does not grow;
+as with other changes of reduction axis, runtime rounding can differ.
+
 ### Static indices, slices, and masks
 
 A separate post-lowering phase works on physical TFL tensor shapes in both
@@ -527,10 +549,13 @@ layout modes:
   integer addition, comparisons, casts, and selection. Floating-point
   arithmetic is not folded; signed addition overflow and out-of-range integer
   narrowing retain the original operations.
-- **Proven nonnegative indices:** remove negative-index checks only when
-  `ArgMax`/`ArgMin`, constants, views, concatenation, and safe integer operations
-  prove a nonnegative range. Addition overflow, unsafe narrowing, unknown
-  runtime values, and analysis-budget exhaustion retain the checks.
+- **Integer bounds:** exact integer compare/select clamps with a single-use
+  predicate can become `Maximum` or `Minimum`. A nonnegative lower clamp
+  proves the sign; an upper clamp alone does not. Propagate bounds through
+  constants, `ArgMax`/`ArgMin`, views, concatenation, casts, addition and
+  multiplication. Remove negative-index checks only if the result cannot
+  be negative. Possible overflow, unsafe narrowing or insufficient evidence
+  retain the checks. This does not establish an in-bounds upper index.
 - **Concat/Slice simplification:** when a static slice lies entirely within one
   concatenated operand, slice that operand directly, or reuse it if the slice
   selects it in full. Cross-boundary slices and fused activations are retained;
@@ -741,6 +766,7 @@ repository; use the revision matching your compiler when running tests.
 | [Wide depthwise convolution](https://github.com/FlashUnlimited2019/onnx-mlir-to-tflite/blob/main/test/e2e/run_wide_depthwise.py) | Kernel selection near the channel threshold and runtime compatibility. |
 | [Static updates](https://github.com/FlashUnlimited2019/onnx-mlir-to-tflite/blob/main/test/e2e/run_static_grid_updates.py) | Regular and irregular coordinates and exact copies of exceptional values. |
 | [Static indexing](https://github.com/FlashUnlimited2019/onnx-mlir-to-tflite/blob/main/test/e2e/run_static_index_optimizations.py) | Index folding, overflow, shared slices, and masks. |
+| [Gather sampling](https://github.com/FlashUnlimited2019/onnx-mlir-to-tflite/blob/main/test/e2e/run_gather_sampling.py) | Row sampling, grouped correlation, negative indices, and unequal or shared branches. |
 | [Index layout](https://github.com/FlashUnlimited2019/onnx-mlir-to-tflite/blob/main/test/e2e/run_index_layout_cleanup.py) | Broadcast gathers, masked selection, and integer division bounds. |
 | [Padded suppression](https://github.com/FlashUnlimited2019/onnx-mlir-to-tflite/blob/main/test/e2e/run_static_padded_nms.py) | Thresholds, ties, degenerate boxes, workspace limits, and rejected patterns. |
 | [GRU projections](https://github.com/FlashUnlimited2019/onnx-mlir-to-tflite/blob/main/test/e2e/run_gru_projections.py) | Reset equations, directions, and projection packing. |

@@ -478,6 +478,11 @@ public:
       signalPassFailure();
       return;
     }
+    if (failed(optimizeTFLSampling(module))) {
+      module.emitError("ONNXToTFL sampling optimization failed");
+      signalPassFailure();
+      return;
+    }
     if (failed(finalizeEntryPointTypes(module))) {
       signalPassFailure();
       return;

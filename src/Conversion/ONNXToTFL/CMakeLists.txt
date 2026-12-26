@@ -52,6 +52,7 @@ add_onnx_mlir_library(OMONNXToTFL
   Tensor/ScatterND.cpp
   Tensor/StaticUpdate.cpp
   Tensor/StaticIndexOptimize.cpp
+  Tensor/GatherSampling.cpp
   Tensor/LayoutCleanup.cpp
   Tensor/Sequence.cpp
   Tensor/Pad.cpp
