@@ -92,7 +92,19 @@ public:
     if (auto attr = op->template getAttrOfType<IntegerAttr>("keepdims"))
       keepDims = attr.getValue().getSExtValue() != 0;
 
-    if (sourceInputType.getEncoding() || sourceResultType.getEncoding()) {
+    // Unencoded rank-four inputs use NHWC in either mode. Moving C past
+    // H/W must not reorder the reduced axes (FP32 accumulation order), or
+    // the surviving axes when keepdims=0 (the result then uses ONNX order).
+    // Keeping dimensions already preserves the physical layout. Test axis
+    // identities, not extents: equal-sized dimensions can still be swapped.
+    bool directNHWC = false;
+    if (rank == 4) {
+      bool reductionOrderPreserved = !seen[1] || (!seen[2] && !seen[3]);
+      bool resultOrderPreserved = keepDims || seen[1] || (seen[2] && seen[3]);
+      directNHWC = reductionOrderPreserved && resultOrderPreserved;
+    }
+    if (sourceInputType.getEncoding() || sourceResultType.getEncoding() ||
+        directNHWC) {
       FailureOr<Value> result =
           createTFLLayoutAwareReduction(rewriter, op.getLoc(), "tfl.mean",
               input, sourceInputType, sourceResultType, axes, keepDims);
@@ -102,28 +114,7 @@ public:
       return success();
     }
 
-    // Preserve the compact and well-optimized spatial rank-4 path used by
-    // global spatial reductions. Both the reduction axes and result dimension
-    // order are already correct in physical NHWC here.
-    SmallVector<int64_t> sortedAxes(axes);
-    llvm::sort(sortedAxes);
-    bool directSpatialRank4 =
-        rank == 4 && sortedAxes == SmallVector<int64_t>{2, 3};
-    if (directSpatialRank4) {
-      for (int64_t &axis : axes)
-        axis = mapNCHWAxisToNHWC(axis);
-      Value axisValue = createI32ShapeConstant(rewriter, op.getLoc(), axes);
-      SmallVector<NamedAttribute> attributes{
-          rewriter.getNamedAttr("keep_dims", rewriter.getBoolAttr(keepDims))};
-      Type resultType = convertRank4NCHWToNHWCType(sourceResultType);
-      Operation *mean = createTFLOperation(rewriter, op.getLoc(), "tfl.mean",
-          TypeRange{resultType}, ValueRange{input, axisValue}, attributes);
-      rewriter.replaceOp(op, mean->getResults());
-      return success();
-    }
-
-    // Every other legacy reduction is expressed in logical ONNX dimension
-    // order. Rank-4 inputs are physically NHWC, so restore NCHW first.
+    // Otherwise reduce in logical ONNX order.
     if (rank == 4) {
       Value permutation =
           createI32ShapeConstant(rewriter, op.getLoc(), {0, 3, 1, 2});

@@ -135,6 +135,14 @@ and output layouts agree. A logical transpose whose effect is already carried
 by the type encoding is removed. Operations that require a fixed physical
 layout receive explicit boundary conversions only where needed.
 
+For rank-four FP32 `ReduceMean` on the default NHWC layout, the compiler
+maps axes directly when the move from NCHW to NHWC preserves the relative
+order of the reduced axes and the required output layout. For example,
+the channel mean with `keepdims=1` becomes a single `MEAN` on axis 3,
+without transposing the input or reshaping the result. Dropping only the
+width axis would leave `N,H,C` instead of `N,C,H`, so that case still
+uses logical order. Equal dimension sizes do not relax this check.
+
 For rank-four FP32 arithmetic and Min/Max, lower-rank operands broadcast along
 the logical ONNX suffix axes even when either operand has a permuted physical
 layout. Lowering orders the existing operand axes and inserts only the needed
