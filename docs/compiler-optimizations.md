@@ -17,6 +17,7 @@ but removes outputs that some backends cannot handle.
 | [Transformers and matrix operations](#transformers-and-matrix-operations) | Pack projections, fold matrix transposes, and reduce batch rank. |
 | [Convolution](#convolution-rank-reduction) | Lower eligible Conv3D forms to Conv2D and fold channel shuffles into weights. |
 | [Indexing and updates](#indexing-and-tensor-updates) | Replace regular gathers and scatters with slices, fold indices, and simplify masks. |
+| [Sampling optimization](#grid-sampling) | Precompute separable grids, gather contiguous channel vectors, and [pack compatible sampling branches](#weighted-gather-sampling). |
 | [Recurrent networks](#recurrent-networks) | Unroll static sequences and combine compatible GRU projections. |
 | [Operator selection](#operator-selection-and-backend-compatibility) | Select embedding lookups, avoid unused split outputs, and handle wide depthwise convolutions. |
 | [Complementary optimization](#complementary-tfl-optimization) | Apply optional TensorFlow/LiteRT folding, fusion, and cleanup. |
@@ -31,17 +32,17 @@ The sections below group rewrites by purpose. Their execution order is:
    `experimental` attaches inferred layouts to eligible tensor types.
 3. **Dialect conversion.** Lower ONNX operations to TFL operations, choosing
    implementations based on shapes, attributes, and layout constraints.
-4. **Local TFL rewrites.** Simplify static indexing, then matrix and transformer
-   patterns, then local layouts, splits and [weighted Gather sampling](#weighted-gather-sampling).
-   The TFL IR is already optimized
-   at this point.
+4. **Local TFL rewrites.** Simplify static indexing, apply matrix and
+   transformer rewrites, clean up layouts and splits, then optimize
+   [weighted Gather sampling](#weighted-gather-sampling).
 5. **Optional LiteRT optimization and verified export.** By default, the driver
    runs `litert-opt` before export. If the verified export still has unused
    split outputs, the driver can [retry split cleanup](#post-export-split-check).
 
-Steps 1–4 run in `onnx-mlir-opt --convert-onnx-to-tfl`. The driver option
-`--no-optimize-tfl` keeps these steps and verified export, but skips both
-`litert-opt` and the post-export retry. See [Architecture](architecture.md)
+Steps 1–4 run in `onnx-mlir-opt --convert-onnx-to-tfl`. The driver then
+runs MLIR canonicalization. With `--no-optimize-tfl`, these compiler
+optimizations and verified export still run; only `litert-opt` and the
+post-export retry are skipped. See [Architecture](architecture.md)
 for the full pipeline and [Operator support](operator-support.md) for accepted
 ONNX configurations.
 
@@ -487,12 +488,11 @@ For rank-4 FP32 `GridSample`, the compiler can replace coordinate-based
 `GatherND` operations with ordinary `Gather` operations in both layout modes.
 It keeps all sampling intermediates at rank four or lower.
 
-- **Constant grid, bilinear with zero padding:** Check every batch and
-  position for the same separable coordinates `(x[column], y[row])`.
-  For in-bounds samples, precompute the
-  neighbor indices and fractions for each axis, then interpolate along width
-  and height separately. The coordinates need not be uniformly spaced. This
-  uses the supplied FP32 coordinates rather than reconstructing a resize grid.
+- **Constant grid, bilinear with zero padding:** Check that every batch
+  uses the same separable coordinates `(x[column], y[row])`. For in-bounds
+  samples, precompute neighbor indices and interpolation weights for each
+  axis, then interpolate along width and height separately. The coordinates
+  need not be uniformly spaced.
 - **Unrestricted runtime grid, bilinear with zero padding:** Process
   coordinate pairs together. Add two zero cells on each spatial side
   of the feature map, clamp only the lookup addresses, and
@@ -514,20 +514,40 @@ All paths check integer bounds. The constant path limits grid inspection
 and requires the horizontal intermediate to be no larger than the output.
 Runtime lookup tables are limited to 64 MiB. Padded copies are also
 limited to twice the output size, except for normalized grids with copies
-of at most 64 KiB. Unmatched cases retain the general lowering. See the
-[sampling regression tests](https://github.com/FlashUnlimited2019/onnx-mlir-to-tflite/blob/main/test/e2e/run_grid_sample_optimizations.py)
-for boundary, fallback, and rank checks.
+of at most 64 KiB. Unmatched cases retain the general lowering.
+
+**Reuse across branches.** When several grids sample the same feature map,
+the lowering can expose identical operations to the optional
+[LiteRT optimization stage](#complementary-tfl-optimization):
+
+- Runtime grids with the same padding and table shape can share one
+  `Pad → Reshape` chain even when their lookup indices differ.
+- Separable constant grids with the same horizontal indices and weights
+  can share the width interpolation. If the vertical operations also
+  match, multiple named outputs can refer to the same result tensor.
+
+Equal grid shapes alone do not imply equal coordinates. These savings
+depend on which computations are identical in the lowered graph.
 
 ### Weighted Gather sampling
 
-For a single-image FP32 feature map, a transpose followed by a reshape
-can produce a `[1,C,H*W]` table. A weighted sampling chain then gathers
-on the last axis and eventually restores NHWC. When all table consumers
-match, the compiler instead views the NHWC input as `[H*W,C]`, gathers
-contiguous rows on axis zero, and broadcasts each weight as `[N,1]`.
-This preserves the index sequence and the order of the weighted additions.
-Only closed, scalar-broadcast pointwise regions between reshapes can
-change orientation; observable intermediate shapes are preserved.
+This rewrite matches an existing `Gather → Mul → Add` sampling pattern.
+It does not require an ONNX `GridSample` node. For a single-image FP32
+feature map, the compiler can remove two transposes by keeping the channels
+of each sampled position contiguous. Both paths start and end in NHWC:
+
+```text
+Before: Transpose → Reshape [1,C,H*W] → Gather(axis=2) → weighted sum
+        → Reshape [1,C,H',W'] → Transpose
+After:  Reshape [H*W,C] → Gather(axis=0) → weighted sum
+        → Reshape [1,H',W',C]
+```
+
+Each tap uses a vector of `N = H' * W'` indices to read `N` rows of
+`C` channels. Its weights broadcast as `[N,1]` over the `[N,C]` result.
+The rewrite preserves the index sequence and addition order. All table
+consumers must match. If a weight computation has other observable uses,
+the compiler preserves their shapes or leaves the chain unchanged.
 
 For grouped correlations, the compiler can sample all channel groups
 together before reducing each group independently. The two channel splits
@@ -705,10 +725,16 @@ performance depends on its kernels and should be measured on that backend.
 ## Complementary TFL optimization
 
 The default `litert-opt` pipeline runs `tfl-optimize-batch-matmul` and
-`tfl-optimize`, followed by `canonicalize`, `cse`, and `symbol-dce`. For
-example, an eligible rank-2 `BatchMatMul` with constant right-hand weights
-can become `FullyConnected`. Compatible bias and activation operations may
-then fuse into it. The exact result depends on the graph.
+`tfl-optimize`, followed by `canonicalize`, `cse`, and `symbol-dce`.
+It can fold constant expressions, turn eligible rank-2 `BatchMatMul`
+operations with constant right-hand weights into `FullyConnected`, and
+fuse compatible bias and activation operations.
+
+Common subexpression elimination (`cse`) reuses identical computations,
+such as the shared interpolation in [grid sampling](#grid-sampling).
+By contrast, the compiler's [grouped sampling rewrite](#weighted-gather-sampling)
+combines **different channel slices** that use the same indices and weights.
+That rewrite runs before `litert-opt` and remains active with `--no-optimize-tfl`.
 
 ### Post-export split check
 
@@ -759,6 +785,7 @@ repository; use the revision matching your compiler when running tests.
 | [Layout cleanup](https://github.com/FlashUnlimited2019/onnx-mlir-to-tflite/blob/main/test/e2e/run_layout_cleanup.py) | Transposes, tiles, slices, merged or split axes, equal extents, and shared branches. |
 | [Pointwise layouts](https://github.com/FlashUnlimited2019/onnx-mlir-to-tflite/blob/main/test/e2e/run_pointwise_layouts.py) | Broadcasting, singleton views, padding, and fused activations. |
 | [Permuted broadcasts](https://github.com/FlashUnlimited2019/onnx-mlir-to-tflite/blob/main/test/e2e/run_permuted_broadcast.py) | Lower-rank operands and rank-4 permutations, including equal extents. |
+| [ReduceMean layout](https://github.com/FlashUnlimited2019/onnx-mlir-to-tflite/blob/main/test/e2e/run_reduce_mean_layout.py) | Rank-4 axis combinations, negative axes, both `keepdims` settings, and output order. |
 | [Transformer rewrites](https://github.com/FlashUnlimited2019/onnx-mlir-to-tflite/blob/main/test/e2e/run_transformer_rewrites.py) | Split bias placement and tanh-GELU recognition. |
 | [Layer normalization](https://github.com/FlashUnlimited2019/onnx-mlir-to-tflite/blob/main/test/e2e/run_layer_normalization.py) | Omitted, constant, and runtime bias across ranks 2–5. |
 | [Group normalization](https://github.com/FlashUnlimited2019/onnx-mlir-to-tflite/blob/main/test/e2e/run_group_normalization.py) | Rank reduction and channel parameters. |
@@ -766,6 +793,7 @@ repository; use the revision matching your compiler when running tests.
 | [Wide depthwise convolution](https://github.com/FlashUnlimited2019/onnx-mlir-to-tflite/blob/main/test/e2e/run_wide_depthwise.py) | Kernel selection near the channel threshold and runtime compatibility. |
 | [Static updates](https://github.com/FlashUnlimited2019/onnx-mlir-to-tflite/blob/main/test/e2e/run_static_grid_updates.py) | Regular and irregular coordinates and exact copies of exceptional values. |
 | [Static indexing](https://github.com/FlashUnlimited2019/onnx-mlir-to-tflite/blob/main/test/e2e/run_static_index_optimizations.py) | Index folding, overflow, shared slices, and masks. |
+| [Grid sampling](https://github.com/FlashUnlimited2019/onnx-mlir-to-tflite/blob/main/test/e2e/run_grid_sample_optimizations.py) | Constant and runtime grids, coordinate bounds, padding modes, fallback paths, and tensor ranks. |
 | [Gather sampling](https://github.com/FlashUnlimited2019/onnx-mlir-to-tflite/blob/main/test/e2e/run_gather_sampling.py) | Row sampling, grouped correlation, negative indices, and unequal or shared branches. |
 | [Index layout](https://github.com/FlashUnlimited2019/onnx-mlir-to-tflite/blob/main/test/e2e/run_index_layout_cleanup.py) | Broadcast gathers, masked selection, and integer division bounds. |
 | [Padded suppression](https://github.com/FlashUnlimited2019/onnx-mlir-to-tflite/blob/main/test/e2e/run_static_padded_nms.py) | Thresholds, ties, degenerate boxes, workspace limits, and rejected patterns. |
